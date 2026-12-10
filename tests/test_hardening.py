@@ -52,7 +52,7 @@ sleep() { :; }
 
     def test_ssh_port_detection_and_firewall_protection(self):
         self.run_sb(
-            ["validate_port", "detect_ssh_ports", "is_ssh_port", "menu_firewall"],
+            ["validate_port", "detect_ssh_ports", "is_ssh_port", "ufw_port_rule", "menu_firewall"],
             r'''
 sshd() { printf 'port 62900\n'; }
 SSH_CONNECTION="1.2.3.4 55555 5.6.7.8 62900"
@@ -68,7 +68,10 @@ SSH_CONNECTION="1.2.3.4 55555 5.6.7.8 21187"
 CALLS="$ROOT/ufw-calls"
 ufw() {
     printf '%s\n' "$*" >> "$CALLS"
-    return 0
+    case "$*" in
+        status) printf 'Status: inactive\n' ;;
+        'delete allow 8443/tcp'|'allow 62900/tcp') return 1 ;;
+    esac
 }
 menu_header() { :; }
 menu_section() { :; }
@@ -78,19 +81,52 @@ pause() { :; }
 read_menu_choice() { read -r REPLY; }
 RED="\\033[31m"; PLAIN="\\033[0m"
 out=$(menu_firewall <<'IN'
-3
-2
-62900
+4
+n
+5
 n
 0
 IN
 )
+[[ $(sort -u "$CALLS") == status ]]
+: > "$CALLS"
+out=$(menu_firewall <<'IN'
+1
+00443/tcp
+1
+5353
+2
+8443/tcp
+2
+62900/tcp
+n
+3
+4
+y
+0
+IN
+)
+grep -Fxq 'allow 443/tcp' "$CALLS"
+if grep -Fxq 'allow 443/udp' "$CALLS"; then exit 1; fi
+grep -Fxq 'allow 5353/tcp' "$CALLS"
+grep -Fxq 'allow 5353/udp' "$CALLS"
+grep -Fxq 'show added' "$CALLS"
 grep -Fxq 'allow 21187/tcp' "$CALLS"
 grep -Fxq 'allow 62900/tcp' "$CALLS"
-! grep -Fxq 'allow 22/tcp' "$CALLS"
-grep -Fxq 'enable' "$CALLS"
-! grep -q 'delete allow 62900' "$CALLS"
-[[ "$out" != *'\033[31m'* ]]
+if grep -Eq '^(allow 22/tcp|--force enable|delete allow 62900/.*)$' "$CALLS"; then exit 1; fi
+[[ "$out" == *'删除 8443/tcp：失败'* && "$out" != *'删除 8443/tcp：完成'* ]]
+[[ "$out" == *'62900/tcp 放行失败，未启用 UFW'* ]]
+# Both SSH rules must succeed before enabling.
+ufw() { printf '%s\n' "$*" >> "$CALLS"; }
+: > "$CALLS"
+menu_firewall <<< $'4\ny\n0\n'
+[[ $(grep -vFx status "$CALLS") == $'allow 21187/tcp\nallow 62900/tcp\n--force enable' ]]
+# Opening the page without UFW does not call any package manager.
+unset -f ufw
+PATH="$ROOT/bin"
+OS_FAMILY=debian
+apt-get() { echo 'unexpected install' >&2; exit 1; }
+menu_firewall
 ''',
         )
 

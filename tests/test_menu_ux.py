@@ -63,9 +63,13 @@ get_singbox_status() { printf '运行中 [v1.14.3]'; }
                 "has_warp_endpoint", "nodes_total_count", "home_status_line", "show_menu",
             ],
             r'''
-# 空回车直接刷新（不报无效选项），0 正常退出，EOF 不死循环
+# 主菜单 6/7/8 保持入口；退出与 EOF 不死循环。
+menu_bbr() { printf 'opened-bbr\n'; }
+menu_firewall() { printf 'opened-firewall\n'; }
+menu_tools() { printf 'opened-tools\n'; }
 show_menu <<< ''
-show_menu <<< '0'
+for key in 6 7 8; do show_menu <<< "$key"; done
+(show_menu <<< '0')
 show_menu < /dev/null
 ''',
         )
@@ -75,6 +79,10 @@ show_menu < /dev/null
         self.assertIn("网络与系统", out)
         self.assertIn("网络加速", out)
         self.assertIn("防火墙管理", out)
+        self.assertIn("8) 检测与运维", out)
+        self.assertIn("opened-bbr", out)
+        self.assertIn("opened-firewall", out)
+        self.assertIn("opened-tools", out)
         self.assertNotIn("无效选项", out)
 
     def test_bbr_submenu_back_has_no_extra_pause_and_eof_exits(self):
@@ -82,25 +90,46 @@ show_menu < /dev/null
             [
                 "ui_width", "ui_rule", "menu_header", "menu_section", "menu_option",
                 "menu_back", "read_menu_choice", "menu_invalid",
-                "menu_bbr", "menu_tcp_buf",
+                "menu_bbr", "menu_bbr_advanced", "menu_tcp_buf",
             ],
             r'''
 PAUSE_COUNT=0
 pause() { PAUSE_COUNT=$((PAUSE_COUNT + 1)); }
 sysctl() { echo bbr; }
 bbr_kernel_desc() { echo BBRv3; }
-bbr_status_short() { :; }
+bbr_status_short() { exit 1; } # 首页不能调用旧状态探测
+bbr_show_status() { echo 'opened-bbr-status'; }
 tcp_buf_status() { :; }
 tcp_buf_recommend_mb() { echo 8; }
-# 进 TCP 调优(6) -> 空回车刷新 -> 0 返回 BBR -> 0 返回上级：全程 0 次 pause
-menu_bbr <<< $'6\n\n0\n0\n'
+# 进 TCP 缓冲区(3)、高级选项(4)再返回：不多停一次。
+menu_bbr <<< $'3\n\n0\n4\n0\n0\n'
 [[ "$PAUSE_COUNT" -eq 0 ]]
-# EOF 直接返回，不死循环
 menu_bbr < /dev/null
 printf 'OK pause=%s\n' "$PAUSE_COUNT"
+menu_bbr <<< $'4\n1\n0\n0\n'
+[[ "$PAUSE_COUNT" -eq 1 ]]
 ''',
         )
         self.assertIn("OK pause=0", out)
+        self.assertIn("opened-bbr-status", out)
+        self.assertNotIn("安装 BBRv3 内核", out.split("网络加速 · 高级选项", 1)[0])
+
+    def test_tools_no_duplicate_entries_and_bark_navigation(self):
+        out = self.run_ui(
+            ["ui_width", "ui_rule", "menu_header", "menu_section", "menu_option",
+             "menu_back", "read_menu_choice", "menu_invalid", "menu_tools"],
+            r'''
+menu_ssh_bark() { echo 'opened-bark'; }
+menu_tools <<< $'6\n0\n'
+menu_tools < /dev/null
+''',
+        )
+        self.assertIn("网络检测", out)
+        self.assertIn("系统维护", out)
+        self.assertIn("6) SSH 登录告警（Bark）", out)
+        self.assertIn("opened-bark", out)
+        self.assertNotIn("防火墙管理", out)
+        self.assertNotIn("网络加速", out)
 
     def test_nodes_and_warp_layouts_and_confirm_cancel(self):
         out = self.run_ui(

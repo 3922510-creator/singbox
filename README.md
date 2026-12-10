@@ -68,7 +68,7 @@ sudo bash singbox.sh
 
 ### 网络加速（BBR / BBRv3）
 
-菜单入口：主菜单 → `6` 网络加速（也可从 `网络检测与系统运维` 进入）
+菜单入口：主菜单 → `6` 网络加速。常用的 BBR、切回 CUBIC 和 TCP 缓冲区直接可选；切换 `fq`、查看完整状态与管理内核集中在 `4` 高级选项。
 
 - 一键切换 `BBR + fq` / `BBRv3 + fq`，或恢复系统默认 `CUBIC + fq_codel`
 - 即时生效：写入 `/etc/sysctl.d/99-zz-bbr-mode.conf` 持久化，同时替换网卡根队列（默认队列只对新网卡生效）
@@ -82,14 +82,14 @@ sudo bash singbox.sh
 - 安装 / 更新 Sing-box 核心
 - `服务与核心 → 8`：卸载核心和服务并删除配置，保留 `sb` 面板。`服务与核心 → 9`：同时删除 `sb` / `SB` 并退出。两项均需输入 `y`，会删除 `/etc/sing-box`（含配置备份），不改动防火墙、DDNS 或 Swap；需要保留配置时请先备份到其他目录。
 - 服务启停、状态查看和日志查看
-- 流媒体与 AI 快捷检测，以及 IP 质量体检（`网络检测与系统运维 → 2`，接入 [xykt/IPQuality](https://github.com/xykt/IPQuality)，涵盖风控评分、主流流媒体/AI 解锁、邮局与黑名单检测；确认后以 root 权限下载运行外部脚本）
-- 回程路由测试：网络检测与系统运维 → `3`，接入 [BestTrace.sh](https://besttrace.sh/)，支持电信 / 联通 / 移动 / 教育网及上游线路识别。
-- **SSH Bark 告警**：`sb → 8 网络检测与系统运维 → 8 SSH Bark 告警`。选 `1` 粘贴以 Device Key 结尾的 HTTPS Bark Webhook URL（支持 URL 中的 HTTP Basic Auth，不回显；不要附带示例消息或查询参数），或留空分开填写服务地址与 Device Key，再选 `2` 测试。仅支持 systemd/journald，需要 Python 3。监听启用后的 SSH 日志：成功登录逐次通知，同一 IP 5 分钟内失败 5 次才通知，30 分钟内不重复爆破告警。只通知，不封禁、不改防火墙，Key 存在 root 可读的 `/etc/sb-ssh-bark.json`。选 `3` 可停用并保留配置；选 `4` 可为每台 VPS 设置独立备注，通知标题及 Bark 分组都会显示备注，留空则用系统主机名。不需要重新填 Webhook 或重启告警服务即可修改备注（从旧版升级后，需先重启一次告警服务以加载新版）。服务中断时的事件不补发，也不能检测宿主机绕过 SSH 的操作。
+- 流媒体与 AI 快捷检测，以及 IP 质量体检（`检测与运维 → 2`，接入 [xykt/IPQuality](https://github.com/xykt/IPQuality)，涵盖风控评分、主流流媒体/AI 解锁、邮局与黑名单检测；确认后以 root 权限下载运行外部脚本）
+- 回程路由：主菜单 `8` → `3`，回车默认测 IPv4 三网，也可选 IPv6、多地含教育网或自定义 IP。探测时直接显示每跳 IP、ASN（查得到时）和延迟，最后附汇总。NextTrace 不可用或未取得跳点时，尝试本机 `traceroute`，只显示 IP 和延迟；两者均限时。没有 IPv6 路由会跳过，不会等待探测超时。
+- **SSH Bark 告警**：`sb → 8 检测与运维 → 6 SSH 登录告警（Bark）`。选 `1` 粘贴以 Device Key 结尾的 HTTPS Bark Webhook URL（支持 URL 中的 HTTP Basic Auth，不回显；不要附带示例消息或查询参数），或留空分开填写服务地址与 Device Key，再选 `2` 测试。仅支持 systemd/journald，需要 Python 3。监听启用后的 SSH 日志：成功登录逐次通知，同一 IP 5 分钟内失败 5 次才通知，30 分钟内不重复爆破告警。只通知，不封禁、不改防火墙，Key 存在 root 可读的 `/etc/sb-ssh-bark.json`。选 `3` 可停用并保留配置；选 `4` 可为每台 VPS 设置独立备注，通知标题及 Bark 分组都会显示备注，留空则用系统主机名。不需要重新填 Webhook 或重启告警服务即可修改备注（从旧版升级后，需先重启一次告警服务以加载新版）。服务中断时的事件不补发，也不能检测宿主机绕过 SSH 的操作。
   - 输入 `y` / `Y` 后才下载并以 root 权限运行上游脚本，`n` 或直接回车取消；首次运行可能安装 NextTrace，结果仅供参考。
   - HTTPS 下载、超时和语法检查，结束后清理面板下载的临时文件；失败会返回面板。不修改 sing-box 配置、不重启服务。
   - 此入口运行在线第三方代码（包括其后续安装器），不是内置离线检测；检测目标、线路判定、架构与发行版兼容性由上游维护。
 - DNS 设置（Cloudflare、Google、Quad9、AliDNS、自定义）
-- UFW 防火墙端口管理，自动保留 SSH 端口避免锁死
+- 主菜单 → `7` 防火墙管理（UFW）：输入裸端口如 `443` 管理 TCP 和 UDP，或输入 `443/tcp`、`443/udp` 只改指定协议。`3` 查看已配置规则；确认启用后先放行已识别的 SSH TCP 端口，放行失败则不启用。进入菜单不会安装 UFW。
 - 配置查看、手动编辑、校验、重置和回滚
 
 ## 安全与可靠性
@@ -152,7 +152,7 @@ python3 -m unittest discover -s tests -v
 
 ## Swap 管理
 
-入口：`sb → 网络检测与系统运维 → 5 Swap 虚拟内存管理`。
+入口：`sb → 8 检测与运维 → 5 Swap 虚拟内存`。
 
 - 查看系统全部 Swap 和内存状态；自定义 128–65536 MiB 创建 Swap，并写入 `/etc/fstab` 开机启用。
 - 只创建和删除 `/var/lib/sb-swap/swapfile`，使用独立标记识别归属，不接管已有 `/swapfile`、Swap 分区或 zram；目录已存在时拒绝覆盖。

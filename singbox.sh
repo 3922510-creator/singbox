@@ -1743,22 +1743,16 @@ media_check_full() {
 # 基于 BestTrace.sh v5.0（https://besttrace.sh/，https://bwg.net）改造。
 # 保留逐项分析与最终汇总；双栈共享识别逻辑，不按目标运营商臆测线路。
 besttrace_analyze_route() {
-    local log_content="$1" family="$2" rc="$3" clean_content asns domestic
+    local log_content="$1" clean_content asns
     local result="未识别（ASN 信息不足）"
     clean_content=$(printf '%s\n' "$log_content" | sed 's/\x1b\[[0-9;]*m//g')
     # 只分析实际跳点，避免 API 提示、地图链接和目标名称造成误判。
     clean_content=$(printf '%s\n' "$clean_content" | grep -E '^[[:space:]]*[0-9]+[[:space:]]' || :)
-    asns=$(printf '%s\n' "$clean_content" | grep -Eo 'AS[0-9]+' | sort -u | tr '\n' ' ')
-    domestic=$(printf '%s\n' "$clean_content" | grep -iE '中国|北京|上海|广州|成都|China|Beijing|Shanghai|Guangzhou|Chengdu' | grep -ivE 'Hong Kong|HongKong|香港|Taiwan|台湾|Macao|Macau|澳门' || :)
-    # 延续 BestTrace 的优先级，但 GIA/GT 不能仅凭 IPv6 ASN 区分。
+    asns=$(printf '%s\n' "$clean_content" | awk '{for (i=3;i<=NF;i++) if ($i ~ /^AS[0-9]+$/) printf "%s ", $i}')
     if [[ "$asns" =~ (^|[[:space:]])AS4809([[:space:]]|$) ]]; then
-        if [[ "$family" == 6 ]]; then
-            result="电信 CN2（AS4809；GIA/GT 未判定）"
-        elif [[ "$domestic" =~ AS4809([^0-9]|$)|59\.43\. ]]; then
-            result="电信 CN2 GIA 特征（国内段 AS4809，仅供参考）"
-        else
-            result="电信 CN2（AS4809；GIA/GT 未判定）"
-        fi
+        result='电信 CN2（AS4809；GIA/GT 未判定）'
+    elif [[ "$clean_content" =~ (^|$'\n')[[:space:]]*[0-9]+[[:space:]]+59\.43\.[0-9]+\.[0-9]+([[:space:]]|$) ]]; then
+        result='电信 CN2 特征（59.43 跳点；GIA/GT 未判定）'
     elif [[ "$asns" =~ (^|[[:space:]])AS(9929|10099)([[:space:]]|$) ]]; then
         result="联通 9929 / A 网（AS9929/AS10099）"
     elif [[ "$asns" =~ (^|[[:space:]])AS58807([[:space:]]|$) ]]; then
@@ -1774,20 +1768,17 @@ besttrace_analyze_route() {
     elif [[ "$asns" =~ (^|[[:space:]])AS(4538|23910)([[:space:]]|$) ]]; then
         result="教育网 CERNET（AS4538/AS23910）"
     fi
-    if (( rc != 0 )); then
-        result="探测失败（退出码 $rc）；已见：$result"
-    fi
     printf '%s' "$result"
 }
 
+besttrace_hops() {
+    awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[[:xdigit:].:%]+$/ && $2 ~ /[.:]/ {print $2}' "$1"
+}
+
 besttrace_print_summary() {
-    local line
-    printf '\nBestTrace 双栈回程 — IPv%s 线路汇总\n' "$family"
-    printf '%s\n' '节点 / 目标 IP / 线路类型' '----------------------------'
-    for line in "${summary[@]}"; do printf '%s\n' "$line"; done
-    printf '%s\n' '----------------------------'
-    echo '线路判断仅供参考；未见某 ASN 不代表一定没走该网络。超时/隐藏跳点不作普通线路判定。'
-    echo 'IPv6 仅凭 AS4809 不区分 GIA/GT；若使用 WARP 等隧道，测到的是隧道出口之后的路径。'
+    printf '\nIPv%s 回程汇总（从本机发起）\n' "$family"
+    printf '  %s\n' "${summary[@]}"
+    printf '\n未到达不等于断网：目标或中间设备可能不回包。线路特征不等于服务商套餐。\n'
 }
 
 besttrace_install() {
@@ -1814,71 +1805,88 @@ besttrace_install() {
 }
 
 besttrace_check() {
-    local family choice target i rc failed=0 tmp result
-    local -a names targets codes summary=()
-    echo 'BestTrace 双栈回程：1) IPv4  2) IPv6  0) 返回'
-    read -rp '请选择 [1/2/0]: ' family || return 0
-    case "$family" in
-        1)
-            family=4
-            targets=(219.141.147.210 202.106.50.1 221.179.155.161 202.96.209.133 210.22.97.1 211.136.112.200 202.96.128.86 210.21.196.6 120.196.165.24 118.112.11.12 119.6.6.6 211.137.96.205 202.112.14.151)
-            names=(北京电信 北京联通 北京移动 上海电信 上海联通 上海移动 广州电信 广州联通 广州移动 成都电信 成都联通 成都移动 成都教育网)
-            codes=(CT CU CM CT CU CM CT CU CM CT CU CM EDU) ;;
-        2)
-            family=6
-            targets=(240e:4c:4008::1 2408:8899::8 2409:8088::a 2001:da8::666)
-            names=(电信 联通 移动 教育网)
-            codes=(CT CU CM EDU) ;;
-        0|'') return 0 ;;
-        *) echo '无效选项。'; return 1 ;;
-    esac
-    echo '1) 三网及教育网  2) 电信  3) 联通  4) 移动  5) 教育网  6) 自定义  0) 返回'
-    read -rp '请选择 [0-6]: ' choice || return 0
+    local family choice target i rc tmp result hops status next native log
+    local -a names targets summary=()
+    printf '\n回程路由（NextTrace / traceroute）\n'
+    printf '  1) IPv4 三网速测\n  2) IPv6 三网速测\n  3) IPv4 多地 + 教育网\n  4) IPv6 三网 + 教育网\n  5) 自定义 IP\n'
+    command -v nexttrace >/dev/null 2>&1 || printf '  i) 安装 NextTrace（可选）\n'
+    printf '  0) 返回\n'
+    read -r -p '请选择（回车测 IPv4 三网）: ' choice || return 0
     case "$choice" in
-        0|'') return 0 ;;
-        1|2|3|4|5) ;;
-        6)
-            read -rp "请输入目标 IPv${family} 地址: " target || return 0
-            if ! python3 -c 'import ipaddress,sys; a=ipaddress.ip_address(sys.argv[1]); sys.exit(a.version != int(sys.argv[2]))' "$target" "$family" 2>/dev/null; then
-                echo 'IP 地址无效或地址族不匹配。'; return 1
+        1|3|'')
+            family=4
+            targets=(219.141.147.210 202.106.50.1 221.179.155.161)
+            names=(北京电信 北京联通 北京移动)
+            if [ "$choice" = 3 ]; then
+                targets+=(202.96.209.133 210.22.97.1 211.136.112.200 202.96.128.86 210.21.196.6 120.196.165.24 118.112.11.12 119.6.6.6 211.137.96.205 202.112.14.151)
+                names+=(上海电信 上海联通 上海移动 广州电信 广州联通 广州移动 成都电信 成都联通 成都移动 成都教育网)
+            fi ;;
+        2|4)
+            family=6
+            targets=(240e:4c:4008::1 2408:8899::8 2409:8088::a)
+            names=(电信 联通 移动)
+            if [ "$choice" = 4 ]; then targets+=(2001:da8::666); names+=(教育网); fi ;;
+        5)
+            read -r -p '目标 IPv4 或 IPv6 地址（回车取消）: ' target || return 0
+            [ -n "$target" ] || return 0
+            if ! target=$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_address(sys.argv[1]))' "$target" 2>/dev/null); then
+                printf 'IP 地址无效，或本机没有 Python 3。\n'; pause; return 0
             fi
-            names=(自定义); targets=("$target"); codes=(OTHER) ;;
-        *) echo '无效选项。'; return 1 ;;
+            family=4; [[ "$target" != *:* ]] || family=6
+            names=(自定义); targets=("$target") ;;
+        i|I) besttrace_install || :; pause; return 0 ;;
+        0) return 0 ;;
+        *) menu_invalid; return 0 ;;
     esac
-    rc=0
-    besttrace_install || rc=$?
-    case "$rc" in 0) ;; 2) return 0 ;; *) return "$rc" ;; esac
-    # 子进程隔离 trap 和日志文件；不继承面板锁，不污染并行运行的测试。
+    next=$(command -v nexttrace) || next=''
+    native=$(command -v traceroute) || native=''
+    if { [ -z "$next" ] && [ -z "$native" ]; } || ! command -v timeout >/dev/null 2>&1; then
+        printf '需要 timeout 和至少一个探测工具（NextTrace 或 traceroute）。\n'; pause; return 0
+    fi
+    # 子进程隔离 trap 和日志；不向探测工具传递面板锁。
     (
         exec 200>&-
         tmp=$(mktemp -d) || exit 1
         trap 'rm -rf -- "$tmp"' EXIT
         trap 'exit 130' INT
         trap 'exit 143' TERM
+        log="$tmp/trace.log"
         for i in "${!targets[@]}"; do
-            case "$choice:${codes[i]}" in
-                1:*|6:*|2:CT|3:CU|4:CM|5:EDU) ;;
-                *) continue ;;
-            esac
-            printf '\n正在测试 IPv%s：%s [%s]\n' "$family" "${names[i]}" "${targets[i]}"
-            rc=0
-            if nexttrace "-$family" "${targets[i]}" -q 1 -M 2>&1 | tee "$tmp/trace.log"; then
-                rc=${PIPESTATUS[0]}
-            else
-                rc=${PIPESTATUS[0]}
-                (( rc != 0 )) || rc=1
+            target=${targets[i]}
+            if [ "$family" = 6 ] && command -v ip >/dev/null 2>&1 && ! ip -6 route get "$target" >/dev/null 2>&1; then
+                summary+=("${names[i]} $target：跳过（本机无可用 IPv6 路由）")
+                continue
             fi
-            case "$rc" in
-                130|143) exit "$rc" ;;
-                0) ;;
-                *) failed=1 ;;
+            printf '\n  [%s/%s] %s %s\n' "$((i + 1))" "${#targets[@]}" "${names[i]}" "$target"
+            hops=''; rc=0
+            if [ -n "$next" ]; then
+                printf '  NextTrace：逐跳显示 IP、ASN 和延迟；* 表示无回应或无 ASN。\n'
+                timeout -k 2 15 "$next" "-$family" -q 1 -M -n -C -m 24 "$target" 2>&1 | tee "$log" || rc=$?
+                case "$rc" in 130|143) exit "$rc" ;; esac
+                hops=$(besttrace_hops "$log")
+            fi
+            if [ -z "$hops" ] && [ -n "$native" ]; then
+                if [ -n "$next" ]; then printf '  NextTrace 未取得跳点，改用本机 traceroute。\n'; fi
+                printf '  traceroute（不提供 ASN）：逐跳显示 IP 和延迟。\n'
+                rc=0
+                timeout -k 2 10 "$native" "-$family" -n -I -q 1 -w 1 -m 24 "$target" 2>&1 | tee "$log" || rc=$?
+                case "$rc" in 130|143) exit "$rc" ;; esac
+                hops=$(besttrace_hops "$log")
+            fi
+            case "$rc:$hops" in
+                124:*|137:*) status='探测超时' ;;
+                0:) status='无响应跳点' ;;
+                0:*) if grep -Fxiq -- "$target" <<< "$hops"; then status='已到达'; else status='目标未响应'; fi ;;
+                *) status="探测失败（退出码 $rc）" ;;
             esac
-            result=$(besttrace_analyze_route "$(cat "$tmp/trace.log")" "$family" "$rc")
-            printf '>>> [智能分析] %s\n' "$result"
-            summary+=("${names[i]} / ${targets[i]} / $result")
+            result=''
+            if [ -n "$hops" ]; then
+                result=" · 末跳 ${hops##*$'\n'} · $(besttrace_analyze_route "$(cat "$log")")"
+            fi
+            summary+=("${names[i]} $target：$status$result")
         done
         besttrace_print_summary
-        exit "$failed"
+        pause
     )
 }
 
@@ -2019,88 +2027,93 @@ is_ssh_port() {
     esac
 }
 
-menu_firewall() {
-    if ! command -v ufw &>/dev/null; then
-        echo -e "  ${YELLOW}未安装 ufw，正在尝试安装...${PLAIN}"
-        case "$OS_FAMILY" in
-            debian) apt-get update -qq && apt-get install -y -qq ufw ;;
-            redhat) yum install -y -q firewalld 2>/dev/null ;;
-            alpine) apk add --no-cache ufw iptables ip6tables >/dev/null 2>&1 ;;
-            *)      : ;;
-        esac
-    fi
-    if ! command -v ufw &>/dev/null; then
-        echo -e "  ${YELLOW}当前系统没有 ufw。${PLAIN}"
-        echo -e "  Alpine : apk add ufw iptables && rc-update add ufw default && rc-service ufw start"
-        echo -e "  其它   : 手动安装 ufw，或直接用 iptables / nftables 放行端口"
-        echo -e "  ${YELLOW}注：Alpine 默认不启用任何防火墙（端口本来就全开），一般无需额外放行。${PLAIN}"
+ufw_port_rule() {
+    local action="$1" label="$2" input port proto yn
+    local protocols=(tcp udp) args=(allow)
+    read -r -p "  ${label}端口（如 443 或 443/tcp，回车取消）: " input || return 0
+    [ -n "$input" ] || return 0
+    if [[ ! "$input" =~ ^([0-9]{1,5})(/(tcp|udp))?$ ]]; then
+        printf '  请输入有效端口，可加 /tcp 或 /udp。\n'
         pause
-        return
+        return 0
     fi
-    local c
-    while true; do
-        local detected_ssh ufw_out ufw_stat
-        detected_ssh=$(detect_ssh_ports)
-        ufw_out=$(LC_ALL=C ufw status 2>/dev/null)
-        if [[ "$ufw_out" == 'Status: active'* ]]; then
-            ufw_stat="${GREEN}已启用${PLAIN}（SSH: ${detected_ssh}）"
-        else
-            ufw_stat="${YELLOW}未启用${PLAIN}（SSH: ${detected_ssh}）"
+    port=$((10#${BASH_REMATCH[1]}))
+    if [ -n "${BASH_REMATCH[3]}" ]; then protocols=("${BASH_REMATCH[3]}"); fi
+    if ! validate_port "$port"; then
+        printf '  端口须在 1–65535 之间。\n'
+        pause
+        return 0
+    fi
+    if [ "$action" = delete ]; then
+        args=(delete allow)
+        if [ "${protocols[0]}" = tcp ] && is_ssh_port "$port"; then
+            read -r -p "  删除 $port/tcp 放行规则可能影响 SSH 登录，继续？[y/N]: " yn || return 0
+            [[ "$yn" =~ ^[Yy]$ ]] || return 0
         fi
-        menu_header "防火墙管理 (ufw)" "端口放行与安全策略" "$ufw_stat"
-        ufw status verbose 2>/dev/null | head -18 | sed 's/^/  /'
-        menu_section "规则操作"
-        menu_option 1 "开放端口（TCP + UDP）"
-        menu_option 2 "关闭 / 删除端口规则"
-        menu_section "开关"
-        menu_option 3 "启用防火墙（自动保留 SSH: ${detected_ssh}）"
-        menu_option 4 "关闭防火墙"
-        menu_option 5 "重载防火墙"
+    fi
+    for proto in "${protocols[@]}"; do
+        if ufw "${args[@]}" "$port/$proto"; then
+            printf '  %s %s/%s：完成。\n' "$label" "$port" "$proto"
+        else
+            printf '  %s %s/%s：失败，请查看上方提示。\n' "$label" "$port" "$proto"
+        fi
+    done
+    pause
+}
+
+menu_firewall() {
+    local detected_ssh ufw_out ufw_stat sp yn allow_ok
+    if ! command -v ufw &>/dev/null; then
+        menu_header "防火墙管理" "未安装 UFW，不会自动安装或启用防火墙。"
+        case "$OS_FAMILY" in
+            debian) printf '  如需使用本菜单，可手动安装：apt install ufw\n' ;;
+            alpine) printf '  如需使用本菜单，可手动安装：apk add ufw iptables ip6tables\n' ;;
+            *) printf '  本菜单仅管理 UFW；若使用 firewalld 或 nftables，请用对应工具。\n' ;;
+        esac
+        pause
+        return 0
+    fi
+    while true; do
+        detected_ssh=$(detect_ssh_ports)
+        ufw_out=$(LC_ALL=C ufw status 2>/dev/null) || ufw_out=''
+        case "$ufw_out" in
+            'Status: active'*)   ufw_stat="${GREEN}已启用${PLAIN}" ;;
+            'Status: inactive'*) ufw_stat="${YELLOW}未启用${PLAIN}" ;;
+            *)                  ufw_stat="${YELLOW}状态读取失败${PLAIN}" ;;
+        esac
+        menu_header "防火墙管理 (UFW)" "" "$ufw_stat · SSH ${detected_ssh}/TCP"
+        menu_section "端口规则"
+        menu_option 1 "放行端口（裸端口 = TCP + UDP）"
+        menu_option 2 "删除放行规则"
+        menu_option 3 "查看已配置规则"
+        menu_section "防火墙开关"
+        menu_option 4 "启用（先放行 SSH）"
+        menu_option 5 "停用"
+        menu_option 6 "重载"
         menu_back
-        read_menu_choice "请选择 [0-5]" || return 0
-        c="$REPLY"
-        case "$c" in
+        read_menu_choice "请选择 [0-6]" || return 0
+        case "$REPLY" in
             "") continue ;;
-            1) local p
-               read -rp "  要开放的端口（回车取消）: " p || continue
-               [[ -z "$p" ]] && continue
-               if [[ "$p" =~ ^[0-9]{1,5}$ ]] && validate_port "$((10#$p))"; then
-                   p=$((10#$p))
-                   ufw allow "$p"/tcp && ufw allow "$p"/udp && echo -e "  ${GREEN}已开放 $p (tcp+udp)${PLAIN}"
-               else echo -e "  ${RED}端口无效！${PLAIN}"; fi
-               pause ;;
-            2) local p yn
-               read -rp "  要关闭的端口（回车取消）: " p || continue
-               [[ -z "$p" ]] && continue
-               if ! [[ "$p" =~ ^[0-9]{1,5}$ ]] || ! validate_port "$((10#$p))"; then
-                   echo -e "  ${RED}端口无效！${PLAIN}"
-               else
-                   p=$((10#$p))
-                   if is_ssh_port "$p"; then
-                       printf '  %b警告：关闭 %s 可能导致当前 SSH 无法登录，确定？[y/N]: %b' "$RED" "$p" "$PLAIN"
-                       read -r yn || continue
-                       [[ ! "$yn" =~ ^[Yy]$ ]] && { echo "  已取消。"; pause; continue; }
-                   fi
-                   ufw delete allow "$p"/tcp 2>/dev/null; ufw delete allow "$p"/udp 2>/dev/null
-                   echo -e "  ${GREEN}已删除 $p 的开放规则${PLAIN}"
-               fi
-               pause ;;
-            3) local sp allow_ok=1
+            1) ufw_port_rule allow 放行 ;;
+            2) ufw_port_rule delete 删除 ;;
+            3) ufw show added; pause ;;
+            4) read -r -p "  先放行 SSH（TCP: $detected_ssh）再启用 UFW？[y/N]: " yn || return 0
+               [[ "$yn" =~ ^[Yy]$ ]] || continue
+               allow_ok=1
                for sp in $detected_ssh; do
-                   if ! ufw allow "${sp}/tcp" &>/dev/null; then
-                       echo -e "  ${RED}放行 SSH 端口 ${sp}/tcp 失败，已取消启用防火墙。${PLAIN}"
+                   if ! ufw allow "${sp}/tcp"; then
+                       printf '  SSH 端口 %s/tcp 放行失败，未启用 UFW。\n' "$sp"
                        allow_ok=0
                        break
                    fi
                done
-               if [ "$allow_ok" -eq 1 ]; then
-                   echo -e "  ${YELLOW}已自动保留 SSH 端口：${detected_ssh} (tcp)，防止锁死。${PLAIN}"
-                   yes | ufw enable && echo -e "  ${GREEN}防火墙已启用${PLAIN}"
-               fi
+               if [ "$allow_ok" -eq 1 ]; then ufw --force enable; fi
                pause ;;
-            4) ufw disable && echo -e "  ${YELLOW}防火墙已关闭${PLAIN}"; pause ;;
-            5) ufw reload && echo -e "  ${GREEN}已重载${PLAIN}"; pause ;;
-            0) return ;;
+            5) read -r -p '  确定停用 UFW？[y/N]: ' yn || return 0
+               [[ "$yn" =~ ^[Yy]$ ]] || continue
+               ufw disable; pause ;;
+            6) ufw reload; pause ;;
+            0) return 0 ;;
             *) menu_invalid ;;
         esac
     done
@@ -2182,7 +2195,6 @@ bbr_status_short() {
     echo -e "  内核      : ${YELLOW}$(uname -r)${PLAIN}    BBR 版本: $(bbr_kernel_desc)"
     echo -e "  拥塞算法  : ${YELLOW}$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)${PLAIN}    默认队列: ${YELLOW}$(sysctl -n net.core.default_qdisc 2>/dev/null)${PLAIN}"
     echo -e "  可用算法  : $(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null)"
-    if bbr_fq_available; then echo -e "  fq 队列   : ${GREEN}可用${PLAIN}"; else echo -e "  fq 队列   : ${YELLOW}不可用（本机内核只有 fq_codel）${PLAIN}"; fi
     if [ -n "$iface" ] && command -v tc >/dev/null 2>&1; then
         echo -e "  ${iface} 实际队列: $(tc qdisc show dev "$iface" 2>/dev/null | head -1)"
     fi
@@ -2560,35 +2572,46 @@ menu_tcp_buf() {
     done
 }
 
-menu_bbr() {
-    local c cc_now qd_now
+menu_bbr_advanced() {
     while true; do
-        cc_now=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
-        qd_now=$(sysctl -n net.core.default_qdisc 2>/dev/null)
-        menu_header "网络加速" "BBR / BBRv3 拥塞控制 · 内核 · TCP 缓冲区" "${YELLOW}${cc_now:-?} + ${qd_now:-?}${PLAIN}（$(bbr_kernel_desc)）"
-        bbr_status_short
-        menu_section "拥塞控制切换（立即生效 + 持久化）"
-        menu_option 1 "BBR + fq_codel（推荐；bbr3 内核即 BBRv3）"
-        menu_option 2 "BBR + fq（实测支持 fq 才切换）"
-        menu_option 3 "CUBIC + fq_codel（恢复默认）"
-        menu_section "内核与缓冲区"
-        menu_option 4 "安装 BBRv3 内核（${BBR3_REPO}，仅 deb 系）"
-        menu_option 5 "查看已安装内核"
-        menu_option 6 "TCP 缓冲区调优"
-        menu_option 7 "完整状态与判定依据"
+        menu_header "网络加速 · 高级选项"
+        menu_option 1 "查看完整状态"
+        menu_option 2 "切换 BBR + fq（需内核支持）"
+        menu_option 3 "查看已安装内核"
+        menu_option 4 "安装 BBRv3 内核（仅 Debian 系）"
         menu_back
-        read_menu_choice "请选择 [0-7]" || return 0
-        c="$REPLY"
-        case "$c" in
+        read_menu_choice "请选择 [0-4]" || return 0
+        case "$REPLY" in
+            "") continue ;;
+            1) bbr_show_status; pause ;;
+            2) bbr_set_bbr_fq; pause ;;
+            3) bbr_list_kernels; pause ;;
+            4) bbr_install_kernel; pause ;;
+            0) return 0 ;;
+            *) menu_invalid ;;
+        esac
+    done
+}
+
+menu_bbr() {
+    local cc_now qd_now
+    while true; do
+        cc_now=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) || cc_now=''
+        qd_now=$(sysctl -n net.core.default_qdisc 2>/dev/null) || qd_now=''
+        menu_header "网络加速" "" "${cc_now:-未知} + ${qd_now:-未知} · $(bbr_kernel_desc)"
+        menu_option 1 "启用 BBR（推荐队列 fq_codel）"
+        menu_option 2 "切回 CUBIC + fq_codel"
+        menu_option 3 "TCP 缓冲区"
+        menu_option 4 "高级选项（状态 / 队列 / 内核）"
+        menu_back
+        read_menu_choice "请选择 [0-4]" || return 0
+        case "$REPLY" in
             "") continue ;;
             1) bbr_set_bbr; pause ;;
-            2) bbr_set_bbr_fq; pause ;;
-            3) bbr_apply cubic fq_codel "CUBIC + fq_codel"; pause ;;
-            4) bbr_install_kernel; pause ;;
-            5) bbr_list_kernels; pause ;;
-            6) menu_tcp_buf ;;
-            7) bbr_show_status; pause ;;
-            0) return ;;
+            2) bbr_apply cubic fq_codel "CUBIC + fq_codel"; pause ;;
+            3) menu_tcp_buf ;;
+            4) menu_bbr_advanced ;;
+            0) return 0 ;;
             *) menu_invalid ;;
         esac
     done
@@ -2835,30 +2858,26 @@ EOF
 menu_tools() {
     local c
     while true; do
-        menu_header "网络检测与系统运维" "解锁检测、回程路由、DNS 与 Swap"
-        menu_section "网络与路由检测"
-        menu_option 1 "流媒体解锁检测（快速）"
-        menu_option 2 "IP 质量与流媒体体检（xykt/IPQuality）"
-        menu_option 3 "回程路由测试（BestTrace / IPv4·IPv6）"
-        menu_section "系统运维"
-        menu_option 4 "DNS 设置（/etc/resolv.conf）"
-        menu_option 5 "Swap 虚拟内存管理"
-        menu_option 6 "防火墙管理（ufw）"
-        menu_option 7 "网络加速（BBR / BBRv3 + TCP 缓冲区）"
-        menu_option 8 "SSH Bark 告警"
+        menu_header "检测与运维"
+        menu_section "网络检测"
+        menu_option 1 "快速检查流媒体解锁"
+        menu_option 2 "完整 IP 体检（质量 / 解锁）"
+        menu_option 3 "回程路由（IPv4 / IPv6）"
+        menu_section "系统维护"
+        menu_option 4 "DNS 设置"
+        menu_option 5 "Swap 虚拟内存"
+        menu_option 6 "SSH 登录告警（Bark）"
         menu_back
-        read_menu_choice "请选择 [0-8]" || return 0
+        read_menu_choice "请选择 [0-6]" || return 0
         c="$REPLY"
         case "$c" in
             "") continue ;;
             1) media_check_quick; pause ;;
             2) media_check_full; pause ;;
-            3) besttrace_check; pause ;;
+            3) besttrace_check || : ;;
             4) menu_dns ;;
             5) menu_swap ;;
-            6) menu_firewall ;;
-            7) menu_bbr ;;
-            8) menu_ssh_bark ;;
+            6) menu_ssh_bark ;;
             0) return ;;
             *) menu_invalid ;;
         esac
@@ -3083,9 +3102,9 @@ show_menu() {
     menu_option 4 "服务与核心（启停 / 更新 / 日志 / 卸载）"
     menu_option 5 "配置管理（查看 / 编辑 / 回滚）"
     menu_section "网络与系统"
-    menu_option 6 "网络加速（BBR / BBRv3 / TCP 缓冲区）"
-    menu_option 7 "防火墙管理（ufw）"
-    menu_option 8 "网络检测与系统运维（解锁 / 路由 / DNS / Swap）"
+    menu_option 6 "网络加速（BBR / TCP）"
+    menu_option 7 "防火墙管理（UFW）"
+    menu_option 8 "检测与运维"
     menu_exit
     read_menu_choice "请选择 [0-8]" || exit 0
     choice="$REPLY"

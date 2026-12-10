@@ -13,7 +13,7 @@ class BestTraceTests(unittest.TestCase):
         source = SCRIPT.read_text()
         functions = "\n".join(
             re.search(r"^" + name + r"\(\) \{\n.*?^\}", source, re.M | re.S).group()
-            for name in ("besttrace_analyze_route", "besttrace_print_summary",
+            for name in ("besttrace_analyze_route", "besttrace_hops", "besttrace_print_summary",
                          "besttrace_install", "besttrace_check", "menu_tools")
         )
         with tempfile.TemporaryDirectory(prefix="sb-besttrace-test-") as directory:
@@ -33,11 +33,24 @@ curl() {
     printf '%s' "$PAYLOAD" > "$target"
     return "${DOWNLOAD_RC:-0}"
 }
+pause() { :; }
+menu_invalid() { :; }
+ip() { printf '%s\n' "$*" >> "$ROOT/routes"; return "${ROUTE_RC:-0}"; }
+timeout() {
+    printf '%s\n' "$*" >> "$ROOT/deadlines"
+    shift 3
+    "$@"
+}
 nexttrace() {
     [[ ! -e /proc/$BASHPID/fd/200 ]] || return 91
     printf '%s\n' "$*" >> "$ROOT/traces"
-    printf '%s\n' "${TRACE:-1  2001:db8::1 AS4837 China}"
+    printf '%s\n' "${TRACE-1  ${@: -1} AS4837 China}"
     return "${TRACE_RC:-0}"
+}
+traceroute() {
+    printf '%s\n' "$*" >> "$ROOT/native"
+    printf '%s\n' "${NATIVE_TRACE-1  ${@: -1} 1 ms}"
+    return "${NATIVE_RC:-0}"
 }
 assert_clean() {
     [[ -z "$(find "$ROOT" -maxdepth 1 -type d -name 'tmp.*' -print)" ]]
@@ -52,8 +65,8 @@ assert_clean() {
 
     def test_cancel_invalid_and_eof(self):
         self.run_shell(r'''
-for input in 0 '' 9 $'2\n0' $'1\n0' $'2\n6\n--help' $'2\n6\n1.1.1.1' $'1\n6\n2001:db8::1'; do
-    besttrace_check <<< "$input" || :
+for input in 0 9 5 $'5\n' $'5\n--help'; do
+    besttrace_check <<< "$input"
 done
 besttrace_check < /dev/null
 [[ ! -e "$ROOT/traces" && ! -e "$ROOT/curl-args" ]]
@@ -63,42 +76,52 @@ assert_clean
     def test_both_families_summary_and_lock_isolation(self):
         output = self.run_shell(r'''
 exec 200>"$ROOT/lock"
-besttrace_check <<< $'1\n1'
-[[ $(wc -l < "$ROOT/traces") == 13 ]]
-grep -Fxq -- '-4 219.141.147.210 -q 1 -M' "$ROOT/traces"
-besttrace_check <<< $'2\n1'
-[[ $(wc -l < "$ROOT/traces") == 17 ]]
-grep -Fxq -- '-6 240e:4c:4008::1 -q 1 -M' "$ROOT/traces"
-grep -Fxq -- '-6 2408:8899::8 -q 1 -M' "$ROOT/traces"
-grep -Fxq -- '-6 2409:8088::a -q 1 -M' "$ROOT/traces"
-grep -Fxq -- '-6 2001:da8::666 -q 1 -M' "$ROOT/traces"
-[[ -e /proc/$$/fd/200 && ! -e "$ROOT/curl-args" ]]
-assert_clean
-''')
-        self.assertIn("IPv4 线路汇总", output)
-        self.assertIn("IPv6 线路汇总", output)
-        self.assertIn("电信 / 240e:4c:4008::1 / 联通 4837", output)
-
-    def test_operator_filters_and_custom(self):
-        self.run_shell(r'''
-for family in 1 2; do
-    for selection in 2 3 4 5; do
-        : > "$ROOT/traces"
-        besttrace_check <<< "$family"$'\n'"$selection"
-        count=$(wc -l < "$ROOT/traces")
-        if [[ "$family" == 1 && "$selection" != 5 ]]; then
-            [[ "$count" == 4 ]]
-        else
-            [[ "$count" == 1 ]]
-        fi
-    done
+besttrace_check <<< ''
+[[ $(wc -l < "$ROOT/traces") == 3 ]]
+grep -Fxq -- '-4 -q 1 -M -n -C -m 24 219.141.147.210' "$ROOT/traces"
+besttrace_check <<< 2
+[[ $(wc -l < "$ROOT/traces") == 6 ]]
+for target in 240e:4c:4008::1 2408:8899::8 2409:8088::a; do
+    grep -Fxq -- "-6 -q 1 -M -n -C -m 24 $target" "$ROOT/traces"
 done
-besttrace_check <<< $'2\n6\n2001:db8::1'
-besttrace_check <<< $'1\n6\n192.0.2.1'
-grep -Fxq -- '-6 2001:db8::1 -q 1 -M' "$ROOT/traces"
-grep -Fxq -- '-4 192.0.2.1 -q 1 -M' "$ROOT/traces"
+[[ -e /proc/$$/fd/200 && ! -e "$ROOT/curl-args" && ! -e "$ROOT/native" ]]
+grep -Fq -- '-k 2 15 nexttrace -4' "$ROOT/deadlines"
 assert_clean
 ''')
+        self.assertIn("IPv4 回程汇总", output)
+        self.assertIn("IPv6 回程汇总", output)
+        self.assertIn("电信 240e:4c:4008::1：已到达", output)
+        self.assertIn("1  219.141.147.210 AS4837 China", output)
+        self.assertIn("1  240e:4c:4008::1 AS4837 China", output)
+        self.assertLess(output.index("219.141.147.210 AS4837"), output.index("IPv4 回程汇总"))
+
+    def test_full_presets_and_custom_details(self):
+        output = self.run_shell(r'''
+besttrace_check <<< 3
+[[ $(wc -l < "$ROOT/traces") == 13 ]]
+besttrace_check <<< 4
+[[ $(wc -l < "$ROOT/traces") == 17 ]]
+TRACE=$'1  2001:db8::42 AS4837\n2  *\n3  2001:db8::1 *'
+besttrace_check <<< $'5\n2001:db8:0::1'
+unset TRACE
+besttrace_check <<< $'5\n192.0.2.1'
+grep -Fxq -- '-6 -q 1 -M -n -C -m 24 2001:db8::1' "$ROOT/traces"
+grep -Fxq -- '-4 -q 1 -M -n -C -m 24 192.0.2.1' "$ROOT/traces"
+assert_clean
+''')
+        self.assertIn("2001:da8::666：已到达", output)
+        self.assertIn("1  2001:db8::42 AS4837\n2  *\n3  2001:db8::1 *", output)
+        self.assertIn("无回应或无 ASN", output)
+
+    def test_ipv6_without_route_skips_every_probe(self):
+        output = self.run_shell(r'''
+ROUTE_RC=2
+besttrace_check <<< 2
+[[ $(wc -l < "$ROOT/routes") == 3 ]]
+[[ ! -e "$ROOT/traces" && ! -e "$ROOT/native" ]]
+assert_clean
+''')
+        self.assertIn("跳过（本机无可用 IPv6 路由）", output)
 
     def test_asn_classification_and_boundaries(self):
         self.run_shell(r'''
@@ -119,30 +142,52 @@ result=$(besttrace_analyze_route $'\e[32m1  2001:db8::1 AS58807 China\e[0m' 6 0)
         self.run_shell(r'''
 result=$(besttrace_analyze_route '1  240e::1 AS4809 China' 6 0)
 [[ "$result" == '电信 CN2（AS4809；GIA/GT 未判定）' ]]
-result=$(besttrace_analyze_route '1  59.43.1.1 AS4809 China Shanghai' 4 0)
-[[ "$result" == *'CN2 GIA 特征'* ]]
-result=$(besttrace_analyze_route '1  59.43.1.1 AS4809 China Hong Kong' 4 0)
-[[ "$result" == *'GIA/GT 未判定'* ]]
+result=$(besttrace_analyze_route $'1  218.30.48.93 AS4134 US\n2  59.43.181.145 * China Shanghai')
+[[ "$result" == '电信 CN2 特征（59.43 跳点；GIA/GT 未判定）' ]]
 result=$(besttrace_analyze_route '1  *' 4 0)
 [[ "$result" == '未识别（ASN 信息不足）' ]]
 ''')
 
-    def test_failure_retains_summary_and_continues(self):
+    def test_partial_hops_and_timeout_retain_summary(self):
         output = self.run_shell(r'''
-TRACE_RC=9
-rc=0
-besttrace_check <<< $'2\n1' || rc=$?
-[[ "$rc" == 1 && $(wc -l < "$ROOT/traces") == 4 ]]
+TRACE=$'1  2001:db8::42 AS4837\nTrace Stopped: No Destination Response'
+besttrace_check <<< 2
+TRACE_RC=124
+besttrace_check <<< 2
+[[ $(wc -l < "$ROOT/traces") == 6 && ! -e "$ROOT/native" ]]
 assert_clean
 ''')
-        self.assertIn("IPv6 线路汇总", output)
-        self.assertIn("探测失败（退出码 9）", output)
+        self.assertIn("目标未响应 · 末跳 2001:db8::42", output)
+        self.assertIn("探测超时 · 末跳 2001:db8::42", output)
+
+    def test_no_hops_fallback_and_missing_nexttrace(self):
+        output = self.run_shell(r'''
+TRACE='NextTrace API unavailable'
+TRACE_RC=9
+besttrace_check <<< $'5\n192.0.2.1'
+[[ $(wc -l < "$ROOT/native") == 1 ]]
+[[ $(wc -l < "$ROOT/traces") == 1 ]]
+grep -Fq -- '-k 2 10 traceroute -4' "$ROOT/deadlines"
+command() {
+    if [[ "$*" == '-v nexttrace' ]]; then return 1; fi
+    builtin command "$@"
+}
+NATIVE_TRACE='1  *'
+besttrace_check <<< 2
+[[ $(wc -l < "$ROOT/native") == 4 && ! -e "$ROOT/curl-args" ]]
+assert_clean
+''')
+        self.assertIn("192.0.2.1：已到达", output)
+        self.assertIn("NextTrace API unavailable", output)
+        self.assertIn("1  192.0.2.1 1 ms", output)
+        self.assertIn("traceroute（不提供 ASN）", output)
+        self.assertIn("无响应跳点", output)
 
     def test_interrupt_stops_remaining_targets(self):
         self.run_shell(r'''
 TRACE_RC=130
 rc=0
-besttrace_check <<< $'2\n1' || rc=$?
+besttrace_check <<< 2 || rc=$?
 [[ "$rc" == 130 && $(wc -l < "$ROOT/traces") == 1 ]]
 assert_clean
 ''')
@@ -190,7 +235,6 @@ menu_back() { :; }
 read_menu_choice() { read -r REPLY; }
 besttrace_check() { return 17; }
 pause() { :; }
-set +e
 menu_tools <<'INPUT'
 3
 0
