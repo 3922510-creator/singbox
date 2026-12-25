@@ -1,6 +1,8 @@
 """Isolated shell regression tests: never source the production entry point."""
+import base64
 import pathlib
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -22,6 +24,9 @@ class NodeNamesTests(unittest.TestCase):
             match = re.search(r"^" + name + r"\(\) \{\n.*?^\}", source, re.M | re.S)
             self.assertIsNotNone(match, name)
             functions.append(match.group())
+        pubkey_func = re.search(r"^get_reality_pubkey\(\) \(\n.*?^\)", source, re.M | re.S)
+        self.assertIsNotNone(pubkey_func)
+        functions.append(pubkey_func.group())
         with tempfile.TemporaryDirectory(prefix="sb-names-test-") as directory:
             prelude = r'''
 set -e -o pipefail
@@ -32,7 +37,6 @@ REALITY_META="$META_DIR/reality.txt"
 # Explicit isolation: no network, service operations, or real config initialization.
 ensure_config() { :; }
 get_public_ip() { printf '192.0.2.1'; }
-get_reality_pubkey() { printf 'public-key'; }
 svc_active() { return 0; }
 svc_restart() { echo unexpected-restart >&2; return 99; }
 sleep() { :; }
@@ -78,6 +82,7 @@ rename_node <<< '0'
 
     def test_list_and_share_links_for_both_protocols(self):
         self.run_shell(r'''
+printf '%s|%043d\n' vless-reality-443 0 anytls-reality-8444 0 > "$REALITY_META"
 save_node_name vless-reality-443 '香港 #1'
 save_node_name anytls-reality-8444 '日本 & 2'
 output=$(view_node_links)
@@ -85,6 +90,39 @@ output=$(view_node_links)
 [[ "$output" = *'AnyTLS-Reality | 日本 & 2'* ]]
 [[ "$output" = *"#$(node_link_fragment vless-reality-443)"* ]]
 [[ "$output" = *"#$(node_link_fragment anytls-reality-8444)"* ]]
+''')
+
+    @unittest.skipUnless(shutil.which("openssl"), "OpenSSL is required for key recovery")
+    def test_share_links_recover_from_missing_empty_and_invalid_public_keys(self):
+        # RFC 7748 section 6.1: Alice's published X25519 test key pair.
+        def key(hexadecimal):
+            return base64.urlsafe_b64encode(bytes.fromhex(hexadecimal)).decode().rstrip("=")
+
+        private = key("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        public = key("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+        self.run_shell(f"private='{private}'\npublic='{public}'\n" + r'''
+jq --arg key "$private" '.inbounds[].tls.reality |= (. + {enabled:true,private_key:$key})' \
+  "$CONFIG_FILE" > "$CONFIG_FILE.new"
+mv "$CONFIG_FILE.new" "$CONFIG_FILE"
+check_links() {
+    output=$(view_node_links)
+    grep -Eq "anytls://.*&pbk=$public&" <<< "$output"
+    grep -Eq "vless://.*&pbk=$public&" <<< "$output"
+    [[ "$output" != *"$private"* ]]
+}
+before=$(sha256sum "$CONFIG_FILE")
+check_links
+[ ! -e "$REALITY_META" ]
+printf '%s\n' 'anytls-reality-8444|' 'vless-reality-443|invalid' > "$REALITY_META"
+check_links
+[ "$(sha256sum "$CONFIG_FILE")" = "$before" ]
+''')
+
+    def test_share_links_skip_nodes_without_public_or_private_key(self):
+        self.run_shell(r'''
+output=$(view_node_links 2> "$META_DIR/warnings")
+[[ "$output" != *://* ]]
+[ "$(grep -c '无法取得 REALITY 公钥' "$META_DIR/warnings")" = 2 ]
 ''')
 
     def test_validation_and_eof(self):

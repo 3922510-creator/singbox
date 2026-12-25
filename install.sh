@@ -57,28 +57,28 @@ apk_ensure_community() {
 install_deps() {
     family=$(detect_family)
     missing=0
-    for c in curl jq wget qrencode flock bash; do
+    for c in curl jq wget qrencode flock bash openssl; do
         command -v "$c" >/dev/null 2>&1 || missing=1
     done
     if [ "$missing" -eq 0 ]; then ok "依赖已就绪"; return 0; fi
 
-    msg "安装依赖 (curl jq wget qrencode flock bash)  系统: ${family}"
+    msg "安装依赖 (curl jq wget qrencode flock bash openssl)  系统: ${family}"
     case "$family" in
         debian)
-            apt-get update -qq && apt-get install -y -qq curl jq wget ufw qrencode util-linux bash
+            apt-get update -qq && apt-get install -y -qq curl jq wget ufw qrencode util-linux bash openssl
             ;;
         redhat)
-            yum install -y -q curl jq wget firewalld qrencode util-linux bash
+            yum install -y -q curl jq wget firewalld qrencode util-linux bash openssl
             ;;
         alpine)
             apk update -q 2>/dev/null
-            apk add --no-cache curl jq wget util-linux bash ca-certificates kmod iproute2
+            apk add --no-cache curl jq wget util-linux bash ca-certificates kmod iproute2 openssl
             apk_ensure_community
             apk add --no-cache libqrencode-tools 2>/dev/null \
                 || printf '%b提示：qrencode（二维码）未能安装，不影响节点功能%b\n' "$YELLOW" "$PLAIN"
             ;;
         *)
-            err "暂不支持的系统（${family}），请手动安装 curl jq wget qrencode flock bash"
+            err "暂不支持的系统（${family}），请手动安装 curl jq wget qrencode flock bash openssl"
             return 1
             ;;
     esac

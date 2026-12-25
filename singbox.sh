@@ -695,7 +695,36 @@ singbox_version_ge() {
 }
 
 save_reality_meta()   { mkdir -p "$META_DIR"; echo "$1|$2" >> "$REALITY_META"; }
-get_reality_pubkey()  { [ -f "$REALITY_META" ] && grep -F "$1|" "$REALITY_META" | tail -1 | cut -d'|' -f2; }
+get_reality_pubkey() (
+    # 导出是只读操作；元数据丢失时从同一入站的现有私钥恢复公钥。
+    set +x
+    set -o pipefail
+    local tag="$1" kind="$2" public_key private_key
+    if [ -r "$REALITY_META" ]; then
+        public_key=$(awk -F '|' -v tag="$tag" '$1 == tag { key = $2 } END { print key }' "$REALITY_META")
+        if [[ "$public_key" =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+            printf '%s\n' "$public_key"
+            return 0
+        fi
+    fi
+
+    command -v openssl >/dev/null 2>&1 || return 1
+    private_key=$(jq -er --arg tag "$tag" --arg kind "$kind" '
+        .inbounds[]? | select(.tag == $tag and .type == $kind and .tls.reality.enabled == true)
+        | .tls.reality.private_key | strings
+    ' "$CONFIG_FILE") || return 1
+    [[ "$private_key" =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
+    public_key=$(
+        {
+            # RFC 8410: PKCS#8 X25519 DER prefix, followed by the 32-byte key.
+            printf '\060\056\002\001\000\060\005\006\003\053\145\156\004\042\004\040'
+            printf '%s=\n' "$private_key" | tr '_-' '/+' | base64 -d
+        } | openssl pkey -inform DER -pubout -outform DER |
+            tail -c 32 | openssl base64 -A | tr '/+' '_-' | tr -d '='
+    ) || return 1
+    [[ "$public_key" =~ ^[A-Za-z0-9_-]{43}$ ]] || return 1
+    printf '%s\n' "$public_key"
+)
 remove_reality_meta() {
     [ -f "$REALITY_META" ] || return 0
     grep -vF "$1|" "$REALITY_META" > "${REALITY_META}.tmp" 2>/dev/null
@@ -1299,10 +1328,15 @@ view_node_links() {
     while IFS=$'\x1f' read -r kind tag port f4 f5 f6; do
         [ -n "$kind" ] || continue
         display=$(node_display_name "$tag")
+        if [[ "$kind" == vless || "$kind" == anytls ]]; then
+            if ! pbk=$(get_reality_pubkey "$tag" "$kind"); then
+                printf '  %s：无法取得 REALITY 公钥，已跳过分享链接。请检查 OpenSSL 和节点配置。\n' "$display" >&2
+                continue
+            fi
+        fi
         case "$kind" in
             vless)
                 idx=$((idx+1))
-                pbk=$(get_reality_pubkey "$tag")
                 link="vless://$f4@$host:$port?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$f5&fp=chrome&pbk=$pbk&sid=$f6&type=tcp#$(node_link_fragment "$tag")"
                 links+=("$link")
                 tags+=("$display")
@@ -1314,7 +1348,6 @@ view_node_links() {
                 ;;
             anytls)
                 idx=$((idx+1))
-                pbk=$(get_reality_pubkey "$tag")
                 link="anytls://$f4@$host:$port/?security=reality&sni=$f5&fp=chrome&pbk=$pbk&sid=$f6#$(node_link_fragment "$tag")"
                 links+=("$link")
                 tags+=("$display")
