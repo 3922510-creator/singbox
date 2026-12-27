@@ -5,7 +5,7 @@
 # --------------------------------------------------------------------
 #  特性:
 #    • 同时支持 systemd（Debian/Ubuntu/RHEL）与 OpenRC（Alpine）发行版
-#    • VLESS-Reality / AnyTLS-Reality / SS2022 节点管理（二维码 / 分享链接）
+#    • VLESS-Reality / VLESS-WS / AnyTLS-Reality / SS2022 节点管理（二维码 / 分享链接）
 #    • TCP/UDP 端口转发
 #    • WARP / SOCKS5 / SS 家宽出口（AI / 流媒体 / 自定义分流）
 #    • 实用小工具（流媒体解锁检测 / 回程路由 / DNS / 防火墙 / Swap）
@@ -826,7 +826,13 @@ prompt_delete_index() {
         nt=$(inbound_node_type "$real")
         display="$tag"
         case "$nt" in
-            vless)  display=$(node_display_name "$tag"); extra=" [VLESS]" ;;
+            vless)
+                display=$(node_display_name "$tag")
+                extra=" [VLESS]"
+                if [ "$(jq -r --argjson i "$real" '.inbounds[$i].transport.type // ""' "$CONFIG_FILE")" = ws ]; then
+                    extra=" [VLESS-WS]"
+                fi
+                ;;
             anytls) display=$(node_display_name "$tag"); extra=" [AnyTLS]" ;;
             ss2022) display=$(node_display_name "$tag"); extra=" [SS2022]" ;;
             direct)
@@ -1161,6 +1167,53 @@ add_reality_node() {
     fi
 }
 
+vless_ws_link() {
+    local uuid="$1" host="$2" port="$3" path="$4" fragment encoded_path
+    fragment=$(node_link_fragment "$5") || return 1
+    encoded_path=$(jq -nr --arg path "$path" '$path | @uri') || return 1
+    printf 'vless://%s@%s:%s?encryption=none&security=none&type=ws&path=%s#%s' \
+        "$uuid" "$host" "$port" "$encoded_path" "$fragment"
+}
+
+add_vless_ws_node() {
+    [ -f "$BIN_FILE" ] || { printf '请先安装 Sing-box！\n' >&2; return 1; }
+    ensure_config || return 1
+    printf '\n  VLESS + WebSocket（无 TLS 直连）\n'
+    local port host path random uuid tag name candidate link yn
+    port=$(read_valid_port 'TCP 监听端口 [默认 10080]: ' 10080 1) || return 1
+    random=$("$BIN_FILE" generate rand 8 --hex) || return 1
+    [[ "$random" =~ ^[0-9a-f]{16}$ ]] || return 1
+    while true; do
+        read -rp "WebSocket 路径 [默认 /ws-$random]: " path || return 1
+        path=${path:-/ws-$random}
+        if [[ ${#path} -le 200 && "$path" =~ ^(/[A-Za-z0-9_-]+)+$ ]]; then break; fi
+        printf '路径须以 / 开头，每段只允许字母、数字、下划线和连字符。\n' >&2
+    done
+    name=$(read_node_name) || return 1
+    uuid=$("$BIN_FILE" generate uuid) || return 1
+    [ -n "$uuid" ] || return 1
+    tag="vless-ws-direct-$port"
+    candidate=$(jq --argjson port "$port" --arg uuid "$uuid" --arg path "$path" --arg tag "$tag" '
+        if any(.inbounds[]?; .tag == $tag) then error("入站标识已存在")
+        else .inbounds += [{type:"vless", tag:$tag, listen:"::", listen_port:$port,
+            users:[{uuid:$uuid}], transport:{type:"ws", path:$path}}] end
+    ' "$CONFIG_FILE") || return 1
+    read -rp '保存入站、重启 Sing-box 并尝试放行该 TCP 端口？[y/N]: ' yn || return 0
+    [[ "$yn" =~ ^[Yy]$ ]] || return 0
+
+    apply_config_and_restart "$candidate" || return 1
+    save_node_name "$tag" "$name" || printf '节点已创建，但备注保存失败。\n' >&2
+    report_firewall_port "$port" tcp
+    host=$(format_url_host "$(get_public_ip)")
+    if [ "$host" = 127.0.0.1 ]; then printf '  未识别到公网 IP，请将链接地址换成服务器公网 IP 或域名。\n'; fi
+    link=$(vless_ws_link "$uuid" "$host" "$port" "$path" "$tag") || return 1
+    printf '  分享链接: %s\n' "$link"
+    if command -v qrencode &>/dev/null; then
+        read -rp '  是否显示二维码？[y/N]: ' yn || return 0
+        if [[ "$yn" =~ ^[Yy]$ ]]; then qrencode -t ANSIUTF8 "$link"; fi
+    fi
+}
+
 add_anytls_node() {
     [ ! -f "$BIN_FILE" ] && echo -e "${RED}请先安装 Sing-box！${PLAIN}" && return 1
     ensure_config || return 1
@@ -1302,20 +1355,24 @@ view_node_links() {
       def rows(kind):
         .inbounds[]? | select(
           if kind == "ss2022" then (.type == "shadowsocks" and ((.tag // "") | startswith("ss2022-")))
+          elif kind == "vless-ws" then (.type == "vless" and .transport.type == "ws")
+          elif kind == "vless" then (.type == "vless" and .transport.type != "ws")
           else .type == kind end
         ) | [
           kind,
           (.tag // ""),
           ((.listen_port // "") | tostring),
-          (if kind == "vless" then (.users[0].uuid // "")
+          (if kind == "vless" or kind == "vless-ws" then (.users[0].uuid // "")
            elif kind == "anytls" then (.users[0].password // "")
            else (.method // "") end),
           (if kind == "ss2022" then (.password // "")
+           elif kind == "vless-ws" then (.transport.path // "/")
            else (.tls.server_name // "") end),
           (if kind == "ss2022" then ""
+           elif kind == "vless-ws" then (if .tls.enabled == true then "tls" else "none" end)
            else (.tls.reality.short_id[0] // "") end)
         ] | join("\u001f");
-      (rows("vless"), rows("anytls"), rows("ss2022"))
+      (rows("vless"), rows("vless-ws"), rows("anytls"), rows("ss2022"))
     ' "$CONFIG_FILE" 2>/dev/null) || return 1
 
     if [ -z "$records" ]; then
@@ -1344,6 +1401,19 @@ view_node_links() {
                 echo -e "      SNI : $f5  |  ShortId: $f6"
                 echo -e "      公钥: ${pbk:-未记录}"
                 echo -e "      链接: ${YELLOW}$link${PLAIN}"
+                declare -F ui_subrule >/dev/null && ui_subrule
+                ;;
+            vless-ws)
+                if ! [[ "$tag" =~ ^vless-ws-direct-[0-9]+$ && "$f6" == none ]]; then
+                    printf '  VLESS-WS | %s | 非面板创建的无 TLS 直连节点，跳过链接生成。\n' "$display"
+                    continue
+                fi
+                link=$(vless_ws_link "$f4" "$host" "$port" "$f5" "$tag") || continue
+                idx=$((idx+1))
+                links+=("$link")
+                tags+=("$display")
+                printf '  [%s] VLESS-WS（无 TLS）| %s | 端口: %s | 路径: %s\n' "$idx" "$display" "$port" "$f5"
+                printf '      链接: %s\n' "$link"
                 declare -F ui_subrule >/dev/null && ui_subrule
                 ;;
             anytls)
@@ -1622,7 +1692,7 @@ menu_system() {
 menu_nodes() {
     local c
     while true; do
-        menu_header "节点管理" "VLESS-Reality / AnyTLS-Reality / SS2022" "$(nodes_summary_line)"
+        menu_header "节点管理" "VLESS-Reality / VLESS-WS / AnyTLS-Reality / SS2022" "$(nodes_summary_line)"
         menu_section "日常操作"
         menu_option 1 "查看节点链接 / 二维码"
         menu_option 2 "修改节点备注（无需重启）"
@@ -1631,8 +1701,9 @@ menu_nodes() {
         menu_option 4 "添加 VLESS-Reality 节点"
         menu_option 5 "添加 AnyTLS-Reality 节点"
         menu_option 6 "添加 Shadowsocks 2022 节点"
+        menu_option 7 "添加 VLESS + WS 节点（无 TLS 直连）"
         menu_back
-        read_menu_choice "请选择 [0-6]" || return 0
+        read_menu_choice "请选择 [0-7]" || return 0
         c="$REPLY"
         case "$c" in
             "") continue ;;
@@ -1642,6 +1713,7 @@ menu_nodes() {
             4) add_reality_node; pause ;;
             5) add_anytls_node; pause ;;
             6) add_ss2022_node; pause ;;
+            7) add_vless_ws_node; pause ;;
             0) return ;;
             *) menu_invalid ;;
         esac

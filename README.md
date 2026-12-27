@@ -36,6 +36,7 @@ sudo bash singbox.sh
 ### 节点与转发
 
 - VLESS-Reality 节点添加、删除与管理
+- VLESS + WS 无 TLS 直连：`sb → 节点管理 → 7`，默认 TCP `10080`，无需域名、证书或反代，支持分享链接和二维码。传输不加密。
 - AnyTLS-Reality 节点添加、删除与管理（需 sing-box ≥ 1.12.0，低于该版本菜单会直接拒绝并提示升级）
 - Shadowsocks 2022：`sb → 节点管理 → 6`，默认 TCP/UDP `8388`，使用 `2022-blake3-aes-256-gcm`，自动生成 32 字节密钥。客户端须支持 SS2022。若新节点导致服务无法启动，恢复上一份配置。
 - 三种节点都支持分享链接与二维码，分享链接含连接凭据，请勿公开。
@@ -62,7 +63,7 @@ sudo bash singbox.sh
 ### v3.8.6：配置保护、防火墙与 SS 家宽
 
 - 已存在的配置若损坏、为空或不是 JSON 对象，脚本会报错退出，保留原文件和 `.bak`，不会自动重置。只有配置不存在时才初始化；各操作遇到配置错误立即中止。
-- VLESS-Reality / AnyTLS-Reality 只申请放行 TCP；SS2022 和端口转发申请 TCP + UDP。防火墙结果单独显示，失败或未识别时不再显示“已放行”。原生 iptables/ip6tables 仅尝试为 INPUT 默认 DROP 补规则，自定义链、nftables、规则持久化和云安全组仍需人工核对。
+- VLESS-Reality / VLESS + WS / AnyTLS-Reality 只申请放行 TCP；SS2022 和端口转发申请 TCP + UDP。防火墙结果单独显示，失败或未识别时不再显示“已放行”。原生 iptables/ip6tables 仅尝试为 INPUT 默认 DROP 补规则，自定义链、nftables、规则持久化和云安全组仍需人工核对。
 - `sb → WARP / SOCKS5 / SS 出口与分流 → 12` 添加或更新 SS 家宽，使用 `isp-ss` 标签，也可接管已有同名 Shadowsocks 出站。地址、端口、加密方式和密钥需与家宽服务端一致；支持三种 SS2022 方式与 aes-128-gcm / aes-256-gcm / chacha20-ietf-poly1305。不安装或修改远端家宽服务。
 - SS 家宽复用 AI、流媒体、域名和指定节点分流，以及临时核心出口 IP 检测；添加出口不会自动启用分流或更改默认出口。更新保留规则及原出站其他选项；配置经核心校验，启动失败自动回滚。菜单 `13` 删除 SS 出口及关联分流规则，保留其他出口；SS 为默认出口时拒绝删除。
 
