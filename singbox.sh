@@ -1175,6 +1175,35 @@ vless_ws_link() {
         "$uuid" "$host" "$port" "$encoded_path" "$fragment"
 }
 
+read_vless_ws_uuid() {
+    local value
+    while true; do
+        read -r -p "  $1" value || return 1
+        if [ -z "$value" ]; then
+            if [ "$#" -gt 1 ]; then printf '%s\n' "$2"; else "$BIN_FILE" generate uuid; fi
+            return $?
+        fi
+        if [[ "$value" =~ ^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$ ]]; then
+            printf '%s\n' "${value,,}"
+            return 0
+        fi
+        printf '  UUID 格式不正确，应为 8-4-4-4-12 位十六进制。\n' >&2
+    done
+}
+
+read_vless_ws_path() {
+    local value
+    while true; do
+        read -r -p "  $1" value || return 1
+        if [ -z "$value" ]; then printf '%s\n' "$2"; return 0; fi
+        if [[ ${#value} -le 200 && "$value" =~ ^(/[A-Za-z0-9_-]+)+$ ]]; then
+            printf '%s\n' "$value"
+            return 0
+        fi
+        printf '  路径须以 / 开头，最多 200 字符，每段只允许字母、数字、下划线和连字符。\n' >&2
+    done
+}
+
 add_vless_ws_node() {
     [ -f "$BIN_FILE" ] || { printf '请先安装 Sing-box！\n' >&2; return 1; }
     ensure_config || return 1
@@ -1183,14 +1212,9 @@ add_vless_ws_node() {
     port=$(read_valid_port 'TCP 监听端口 [默认 10080]: ' 10080 1) || return 1
     random=$("$BIN_FILE" generate rand 8 --hex) || return 1
     [[ "$random" =~ ^[0-9a-f]{16}$ ]] || return 1
-    while true; do
-        read -rp "WebSocket 路径 [默认 /ws-$random]: " path || return 1
-        path=${path:-/ws-$random}
-        if [[ ${#path} -le 200 && "$path" =~ ^(/[A-Za-z0-9_-]+)+$ ]]; then break; fi
-        printf '路径须以 / 开头，每段只允许字母、数字、下划线和连字符。\n' >&2
-    done
+    path=$(read_vless_ws_path "WebSocket 路径 [默认 /ws-$random]: " "/ws-$random") || return 1
     name=$(read_node_name) || return 1
-    uuid=$("$BIN_FILE" generate uuid) || return 1
+    uuid=$(read_vless_ws_uuid 'UUID [留空随机生成]: ') || return 1
     [ -n "$uuid" ] || return 1
     tag="vless-ws-direct-$port"
     candidate=$(jq --argjson port "$port" --arg uuid "$uuid" --arg path "$path" --arg tag "$tag" '
@@ -1212,6 +1236,50 @@ add_vless_ws_node() {
         read -rp '  是否显示二维码？[y/N]: ' yn || return 0
         if [[ "$yn" =~ ^[Yy]$ ]]; then qrencode -t ANSIUTF8 "$link"; fi
     fi
+}
+
+edit_vless_ws_node() {
+    ensure_config || return 1
+    local rows i tag choice count idx old_uuid old_path uuid path candidate yn
+    local -a indices=()
+    rows=$(jq -r '
+        .inbounds | to_entries[] | select(.value |
+            .type == "vless" and .transport.type == "ws" and .tls.enabled != true and
+            (.tag // "" | test("^vless-ws-direct-[0-9]+$")) and (.users | length == 1)) |
+        [.key, .value.tag] | @tsv
+    ' "$CONFIG_FILE") || return 1
+    if [ -z "$rows" ]; then
+        printf '  没有可编辑的 SB 单用户 VLESS + WS 直连节点。\n'
+        return 0
+    fi
+    while IFS=$'\t' read -r i tag; do
+        indices+=("$i")
+        printf '  [%s] %s (%s)\n' "${#indices[@]}" "$(node_display_name "$tag")" "$tag"
+    done <<< "$rows"
+    read -rp '  选择要修改的 WS 节点 [0 返回]: ' choice || return 0
+    case "$choice" in ''|0) return 0 ;; esac
+    count=${#indices[@]}
+    if ! [[ "$choice" =~ ^[1-9][0-9]*$ && ${#choice} -le ${#count} && choice -le count ]]; then
+        printf '  无效的节点序号。\n' >&2
+        return 1
+    fi
+    idx=${indices[choice-1]}
+    old_uuid=$(jq -er --argjson i "$idx" '.inbounds[$i].users[0].uuid | strings' "$CONFIG_FILE") || return 1
+    old_path=$(jq -r --argjson i "$idx" '.inbounds[$i].transport.path // "/"' "$CONFIG_FILE") || return 1
+    uuid=$(read_vless_ws_uuid '新 UUID [留空保留现值]: ' "$old_uuid") || return 1
+    path=$(read_vless_ws_path "新 WebSocket 路径 [留空保留 $old_path]: " "$old_path") || return 1
+    if [ "$uuid" = "$old_uuid" ] && [ "$path" = "$old_path" ]; then
+        printf '  未修改 UUID 或路径。\n'
+        return 0
+    fi
+    candidate=$(jq --argjson i "$idx" --arg uuid "$uuid" --arg path "$path" --arg old_path "$old_path" '
+        .inbounds[$i].users[0].uuid = $uuid |
+        if $path == $old_path then . else .inbounds[$i].transport.path = $path end
+    ' "$CONFIG_FILE") || return 1
+    read -rp '  保存并重启 Sing-box？旧链接可能失效。[y/N]: ' yn || return 0
+    [[ "$yn" =~ ^[Yy]$ ]] || return 0
+    apply_config_and_restart "$candidate" || return 1
+    printf '  WS 节点已更新；可在「查看节点链接 / 二维码」获取新链接。\n'
 }
 
 add_anytls_node() {
@@ -1702,8 +1770,10 @@ menu_nodes() {
         menu_option 5 "添加 AnyTLS-Reality 节点"
         menu_option 6 "添加 Shadowsocks 2022 节点"
         menu_option 7 "添加 VLESS + WS 节点（无 TLS 直连）"
+        menu_section "WS 节点维护"
+        menu_option 8 "修改 VLESS + WS 的 UUID / 路径"
         menu_back
-        read_menu_choice "请选择 [0-7]" || return 0
+        read_menu_choice "请选择 [0-8]" || return 0
         c="$REPLY"
         case "$c" in
             "") continue ;;
@@ -1714,6 +1784,7 @@ menu_nodes() {
             5) add_anytls_node; pause ;;
             6) add_ss2022_node; pause ;;
             7) add_vless_ws_node; pause ;;
+            8) edit_vless_ws_node; pause ;;
             0) return ;;
             *) menu_invalid ;;
         esac

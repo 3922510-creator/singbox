@@ -68,7 +68,8 @@ delete_node <<< $'1\ny\n'; [[ $(ss2022_count) == 0 ]]
         core = os.environ.get('SING_BOX_TEST_BIN') or shutil.which('sing-box')
         if not core:
             self.skipTest('set SING_BOX_TEST_BIN to check with a real sing-box core')
-        self.run_shell('add_vless_ws_node vless_ws_link port_in_use read_valid_port '
+        self.run_shell('add_vless_ws_node vless_ws_link read_vless_ws_uuid read_vless_ws_path '
+                       'port_in_use read_valid_port '
                        'format_url_host save_and_check_config apply_config_and_restart '
                        'read_node_name save_node_name node_display_name node_link_fragment view_node_links', r'''
 ss() { return 1; }
@@ -76,16 +77,53 @@ netstat() { return 1; }
 svc_active() { return 0; }
 svc_restart() { touch "$D/restart"; }
 report_firewall_port() { [[ "$1:$2" == 10080:tcp ]] && touch "$D/firewall"; }
-add_vless_ws_node > "$D/cancel" <<<$'\n/path/ws\n测试节点\nn'
+add_vless_ws_node > "$D/cancel" <<<$'\n/path/ws\n测试节点\n\nn'
 [[ ! -e "$D/restart" && ! -e "$D/firewall" ]]
-add_vless_ws_node > "$D/add" <<<$'\n/path/ws\n测试节点\ny'
+add_vless_ws_node > "$D/add" <<<$'\n/path/ws\n测试节点\ninvalid\nABCDEF01-2222-4333-8444-555555555555\ny'
 [[ -e "$D/restart" && -e "$D/firewall" ]]
 "$BIN_FILE" check -c "$CONFIG_FILE"
 jq -e '.inbounds[0] | .type == "vless" and .listen == "::" and .listen_port == 10080 and (.transport == {type:"ws",path:"/path/ws"}) and (has("tls") | not) and (.users[0] | has("flow") | not)' "$CONFIG_FILE" >/dev/null
 view_node_links > "$D/links"
 link=$(sed -n 's/^  分享链接: //p' "$D/add")
-[[ "$link" == vless://*'@[2001:db8::1]:10080?encryption=none&security=none&type=ws&path=%2Fpath%2Fws#'* ]]
+[[ "$link" == 'vless://abcdef01-2222-4333-8444-555555555555@[2001:db8::1]:10080?encryption=none&security=none&type=ws&path=%2Fpath%2Fws#'* ]]
 [[ "$link" == "$(sed -n 's/^      链接: //p' "$D/links")" ]]
+[[ $(read_vless_ws_uuid 'UUID: ' <<<'') =~ ^[0-9a-f-]{36}$ ]]
+''', core=core)
+
+    def test_edit_ws_credentials_preserves_other_config_and_rolls_back(self):
+        core = os.environ.get('SING_BOX_TEST_BIN') or shutil.which('sing-box')
+        if not core:
+            self.skipTest('set SING_BOX_TEST_BIN to check with a real sing-box core')
+        self.run_shell('edit_vless_ws_node read_vless_ws_uuid read_vless_ws_path '
+                       'save_and_check_config apply_config_and_restart node_display_name', r'''
+old=aaaaaaaa-2222-4333-8444-555555555555
+new=bbbbbbbb-2222-4333-8444-555555555555
+jq --arg old "$old" '.inbounds = [
+  {type:"vless", tag:"external-ws", listen:"::", listen_port:10081,
+   users:[{uuid:$old}], transport:{type:"ws",path:"/external"}},
+  {type:"vless", tag:"vless-ws-direct-10080", listen:"::", listen_port:10080,
+   users:[{name:"keep",uuid:$old}], transport:{type:"ws",path:"/before"}}] |
+  .route.rules = [{inbound:["vless-ws-direct-10080"],outbound:"direct"}]' "$CONFIG_FILE" > "$D/original"
+cp "$D/original" "$CONFIG_FILE"
+svc_active() { return 0; }
+restarts=0
+svc_restart() { restarts=$((restarts+1)); }
+if edit_vless_ws_node <<<$'2\n'; then exit 1; fi
+if edit_vless_ws_node <<<$'99999999999999999999999\n'; then exit 1; fi
+edit_vless_ws_node <<<$'1\n\n\n'
+edit_vless_ws_node <<<"$(printf '1\n%s\n/shared\nn' "$new")"
+cmp "$D/original" "$CONFIG_FILE"
+[[ "$restarts" == 0 && ! -e "$CONFIG_FILE.bak" ]]
+edit_vless_ws_node <<<"$(printf '1\n%s\nbad path\n/Shared/v1\ny' "$new")"
+jq --arg new "$new" '.inbounds[1].users[0].uuid = $new | .inbounds[1].transport.path = "/Shared/v1"' "$D/original" > "$D/expected"
+cmp "$D/expected" "$CONFIG_FILE"
+cmp "$D/original" "$CONFIG_FILE.bak"
+[[ "$restarts" == 1 ]]
+"$BIN_FILE" check -c "$CONFIG_FILE"
+svc_restart() { restarts=$((restarts+1)); [[ "$restarts" == 3 ]]; }
+if edit_vless_ws_node <<<$'1\n\n/rollback\ny'; then exit 1; fi
+cmp "$D/expected" "$CONFIG_FILE"
+[[ "$restarts" == 3 ]]
 ''', core=core)
 
     def test_uninstall_cancel_stop_failure_and_both_modes(self):
