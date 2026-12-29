@@ -17,7 +17,8 @@ class NodeNamesTests(unittest.TestCase):
                  "node_link_fragment", "rename_node", "prompt_delete_index",
                  "inbound_count", "inbound_field", "inbound_node_type", "count_by_type",
                  "ss2022_count", "format_url_host", "apply_config_and_restart",
-                 "view_node_links",
+                 "view_node_links", "add_vmess_ws_node", "vmess_ws_link",
+                 "read_vless_ws_path", "read_vless_ws_uuid",
                  "add_reality_node", "add_anytls_node", "menu_nodes", "delete_node"]
         functions = []
         for name in names:
@@ -48,6 +49,29 @@ JSON
             result = subprocess.run(["bash", "-c", prelude + "\n" + "\n".join(functions) + "\n" + body,
                                      "test", directory], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_vmess_ws_create_cancel_and_export(self):
+        self.run_shell(r'''
+original=$(<"$CONFIG_FILE")
+: > "$META_DIR/core"; chmod +x "$META_DIR/core"; BIN_FILE="$META_DIR/core"
+get_public_ip() { printf '2001:db8::1'; }
+read_valid_port() { local p; read -r p; printf '%s' "${p:-$2}"; }
+apply_config_and_restart() { printf '%s' "$1" > "$CONFIG_FILE"; }
+report_firewall_port() { printf '%s\n' "$*" > "$META_DIR/firewall"; }
+UUID=12345678-1234-1234-1234-123456789abc
+add_vmess_ws_node <<< $'\n\n测试\n'"$UUID"$'\nn'
+[[ $(<"$CONFIG_FILE") == "$original" && ! -e "$META_DIR/firewall" ]]
+output=$(add_vmess_ws_node <<< $'\n\n测试\n'"$UUID"$'\ny')
+jq -e --arg uuid "$UUID" '.inbounds[-1] | .listen_port==15949 and .type=="vmess" and .users==[{name:"default",uuid:$uuid,alterId:0}] and .transport=={type:"ws",path:"/api/v1/stream"} and (has("tls") | not)' "$CONFIG_FILE"
+[[ $(<"$META_DIR/firewall") == '15949 tcp' ]]
+link=$(grep -o 'vmess://[^[:space:]]*' <<< "$output")
+printf '%s' "${link#vmess://}" | base64 -d | jq -e --arg uuid "$UUID" '.id==$uuid and .ps=="测试" and .add=="2001:db8::1" and .aid=="0" and .net=="ws" and .path=="/api/v1/stream" and .tls==""'
+view_node_links > "$META_DIR/links"
+grep -Fq "$link" "$META_DIR/links"
+[[ $(prompt_delete_index '删除节点' node <<<'3') == 2 ]]
+add_vmess_ws_node <<< $'16000\n/other-path\n第二个\n'"$UUID"$'\ny'
+jq -e '.inbounds[-1] | .listen_port==16000 and .transport.path=="/other-path"' "$CONFIG_FILE"
+''')
 
     def test_roundtrip_encoding_clear_and_corruption(self):
         self.run_shell(r'''

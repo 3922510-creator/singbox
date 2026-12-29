@@ -16,7 +16,7 @@
 
 set -o pipefail
 
-SCRIPT_VERSION="v3.8.9"
+SCRIPT_VERSION="v3.8.10"
 SSH_BARK_CONFIG="/etc/sb-ssh-bark.json"  # 不放进 sing-box 的配置扫描目录
 SSH_BARK_UNIT="sb-ssh-bark.service"
 
@@ -265,18 +265,19 @@ nodes_total_count() {
     v=$(count_by_type vless)
     a=$(count_by_type anytls)
     s=$(ss2022_count 2>/dev/null || echo 0)
-    echo $((v + a + s))
+    echo $((v + a + s + $(count_by_type vmess)))
 }
 nodes_summary_line() {
-    local v a s tot
+    local v a s m tot
     v=$(count_by_type vless)
     a=$(count_by_type anytls)
     s=$(ss2022_count 2>/dev/null || echo 0)
-    tot=$((v + a + s))
+    m=$(count_by_type vmess)
+    tot=$((v + a + s + m))
     if [ "$tot" -eq 0 ]; then
         printf '%b暂无节点%b' "$YELLOW" "$PLAIN"
     else
-        printf '%b共 %s 个%b（VLESS %s · AnyTLS %s · SS2022 %s）' "$GREEN" "$tot" "$PLAIN" "$v" "$a" "$s"
+        printf '%b共 %s 个%b（VLESS %s · AnyTLS %s · SS2022 %s · VMess %s）' "$GREEN" "$tot" "$PLAIN" "$v" "$a" "$s" "$m"
     fi
 }
 warp_summary_short() {
@@ -805,7 +806,7 @@ prompt_delete_index() {
     while [ $i -lt "$total" ]; do
         local t
         t=$(inbound_node_type "$i")
-        if [ "$t" == "$filter_type" ] || { [ "$filter_type" = node ] && [[ "$t" = vless || "$t" = anytls || "$t" = ss2022 ]]; }; then
+        if [ "$t" == "$filter_type" ] || { [ "$filter_type" = node ] && [[ "$t" = vless || "$t" = anytls || "$t" = ss2022 || "$t" = vmess ]]; }; then
             idxs+=("$i")
         fi
         i=$((i+1))
@@ -835,6 +836,7 @@ prompt_delete_index() {
                 ;;
             anytls) display=$(node_display_name "$tag"); extra=" [AnyTLS]" ;;
             ss2022) display=$(node_display_name "$tag"); extra=" [SS2022]" ;;
+            vmess) display=$(node_display_name "$tag"); extra=" [VMess]" ;;
             direct)
                 local rip rp
                 rip=$(inbound_field "$real" "override_address")
@@ -1238,6 +1240,48 @@ add_vless_ws_node() {
     fi
 }
 
+vmess_ws_link() {
+    local uuid="$1" host="$2" port="$3" path="$4" display
+    display=$(node_display_name "$5") || return 1
+    jq -nr --arg uuid "$uuid" --arg host "$host" --arg port "$port" --arg path "$path" --arg name "$display" '
+        "vmess://" + ({v:"2",ps:$name,add:$host,port:$port,id:$uuid,aid:"0",scy:"auto",
+        net:"ws",type:"none",host:"",path:$path,tls:""} | tojson | @base64)'
+}
+
+add_vmess_ws_node() {
+    [ -x "$BIN_FILE" ] || { printf '请先安装 Sing-box！\n' >&2; return 1; }
+    ensure_config || return 1
+    printf '\n  VMess AEAD + WebSocket（无 TLS 直连）\n'
+    local port host path uuid tag name candidate link yn
+    port=$(read_valid_port 'TCP 监听端口 [默认 15949]: ' 15949 1) || return 1
+    path=$(read_vless_ws_path 'WebSocket 路径 [默认 /api/v1/stream]: ' /api/v1/stream) || return 1
+    name=$(read_node_name) || return 1
+    uuid=$(read_vless_ws_uuid 'UUID [留空随机生成]: ') || return 1
+    [ -n "$uuid" ] || return 1
+    tag="vmess-ws-direct-$port"
+    candidate=$(jq --argjson port "$port" --arg uuid "$uuid" --arg path "$path" --arg tag "$tag" '
+        if any(.inbounds[]?; .tag == $tag) then error("入站标识已存在")
+        else .inbounds += [{type:"vmess",tag:$tag,listen:"::",listen_port:$port,
+            users:[{name:"default",uuid:$uuid,alterId:0}],transport:{type:"ws",path:$path}}] end
+    ' "$CONFIG_FILE") || return 1
+    read -rp '保存入站、重启 Sing-box 并尝试放行该 TCP 端口？[y/N]: ' yn || return 0
+    [[ "$yn" =~ ^[Yy]$ ]] || return 0
+    apply_config_and_restart "$candidate" || return 1
+    save_node_name "$tag" "$name" || printf '节点已创建，但备注保存失败。\n' >&2
+    report_firewall_port "$port" tcp
+    host=$(get_public_ip)
+    if [ -z "$host" ] || [ "$host" = 127.0.0.1 ]; then
+        printf '  节点已创建；未识别到公网 IP，请用实际入口地址，或稍后在选项 1 查看链接。\n'
+        return 0
+    fi
+    link=$(vmess_ws_link "$uuid" "$host" "$port" "$path" "$tag") || return 1
+    printf '  分享链接: %s\n' "$link"
+    if command -v qrencode &>/dev/null; then
+        read -rp '  是否显示二维码？[y/N]: ' yn || return 0
+        if [[ "$yn" =~ ^[Yy]$ ]]; then qrencode -t ANSIUTF8 "$link"; fi
+    fi
+}
+
 edit_vless_ws_node() {
     ensure_config || return 1
     local rows i tag choice count idx old_uuid old_path uuid path candidate yn
@@ -1424,23 +1468,26 @@ view_node_links() {
         .inbounds[]? | select(
           if kind == "ss2022" then (.type == "shadowsocks" and ((.tag // "") | startswith("ss2022-")))
           elif kind == "vless-ws" then (.type == "vless" and .transport.type == "ws")
+          elif kind == "vmess-ws" then (.type == "vmess" and .transport.type == "ws" and
+            (.tag // "" | test("^vmess-ws-direct-[0-9]+$")) and .tls.enabled != true and
+            (.users | length) == 1 and (.users[0].alterId // 0) == 0)
           elif kind == "vless" then (.type == "vless" and .transport.type != "ws")
           else .type == kind end
         ) | [
           kind,
           (.tag // ""),
           ((.listen_port // "") | tostring),
-          (if kind == "vless" or kind == "vless-ws" then (.users[0].uuid // "")
+          (if kind == "vless" or kind == "vless-ws" or kind == "vmess-ws" then (.users[0].uuid // "")
            elif kind == "anytls" then (.users[0].password // "")
            else (.method // "") end),
           (if kind == "ss2022" then (.password // "")
-           elif kind == "vless-ws" then (.transport.path // "/")
+           elif kind == "vless-ws" or kind == "vmess-ws" then (.transport.path // "/")
            else (.tls.server_name // "") end),
-          (if kind == "ss2022" then ""
+          (if kind == "ss2022" or kind == "vmess-ws" then ""
            elif kind == "vless-ws" then (if .tls.enabled == true then "tls" else "none" end)
            else (.tls.reality.short_id[0] // "") end)
         ] | join("\u001f");
-      (rows("vless"), rows("vless-ws"), rows("anytls"), rows("ss2022"))
+      (rows("vless"), rows("vless-ws"), rows("anytls"), rows("ss2022"), rows("vmess-ws"))
     ' "$CONFIG_FILE" 2>/dev/null) || return 1
 
     if [ -z "$records" ]; then
@@ -1482,6 +1529,14 @@ view_node_links() {
                 tags+=("$display")
                 printf '  [%s] VLESS-WS（无 TLS）| %s | 端口: %s | 路径: %s\n' "$idx" "$display" "$port" "$f5"
                 printf '      链接: %s\n' "$link"
+                declare -F ui_subrule >/dev/null && ui_subrule
+                ;;
+            vmess-ws)
+                link=$(vmess_ws_link "$f4" "$ip" "$port" "$f5" "$tag") || continue
+                idx=$((idx+1))
+                links+=("$link")
+                tags+=("$display")
+                printf '  [%s] VMess-WS（无 TLS）| %s | 端口: %s | 路径: %s\n      链接: %s\n' "$idx" "$display" "$port" "$f5" "$link"
                 declare -F ui_subrule >/dev/null && ui_subrule
                 ;;
             anytls)
@@ -1760,7 +1815,7 @@ menu_system() {
 menu_nodes() {
     local c
     while true; do
-        menu_header "节点管理" "VLESS-Reality / VLESS-WS / AnyTLS-Reality / SS2022" "$(nodes_summary_line)"
+        menu_header "节点管理" "VLESS / AnyTLS / SS2022 / VMess-WS" "$(nodes_summary_line)"
         menu_section "日常操作"
         menu_option 1 "查看节点链接 / 二维码"
         menu_option 2 "修改节点备注（无需重启）"
@@ -1770,10 +1825,11 @@ menu_nodes() {
         menu_option 5 "添加 AnyTLS-Reality 节点"
         menu_option 6 "添加 Shadowsocks 2022 节点"
         menu_option 7 "添加 VLESS + WS 节点（无 TLS 直连）"
+        menu_option 9 "添加 VMess AEAD + WS 节点（无 TLS 直连）"
         menu_section "WS 节点维护"
         menu_option 8 "修改 VLESS + WS 的 UUID / 路径"
         menu_back
-        read_menu_choice "请选择 [0-8]" || return 0
+        read_menu_choice "请选择 [0-9]" || return 0
         c="$REPLY"
         case "$c" in
             "") continue ;;
@@ -1785,6 +1841,7 @@ menu_nodes() {
             6) add_ss2022_node; pause ;;
             7) add_vless_ws_node; pause ;;
             8) edit_vless_ws_node; pause ;;
+            9) add_vmess_ws_node; pause ;;
             0) return ;;
             *) menu_invalid ;;
         esac
