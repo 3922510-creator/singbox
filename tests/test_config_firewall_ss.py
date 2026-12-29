@@ -53,6 +53,44 @@ menu_invalid() { echo invalid >&2; }
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result
 
+    def test_multiple_named_exits_and_scoped_rules(self):
+        self.run_functions(['add_ss_outbound', 'add_socks5_outbound', 'manage_named_split_outbound',
+                            'config_without_split_outbound', 'choose_split_outbound', 'add_scoped_split_rule',
+                            'has_warp_endpoint', 'has_socks5_outbound', 'has_ss_outbound',
+                            'count_split_rules', 'add_warp_node_route', 'split_ruleset_outbound',
+                            'toggle_warp_ruleset'], r'''
+WARP_AI_RULE_TAG=global-ai; WARP_MEDIA_RULE_TAG=global-media
+WARP_AI_RULE_FILE=ai.srs; WARP_MEDIA_RULE_FILE=media.srs; GEOSITE_BASE=https://example.org
+apply_config_and_restart() { printf '%s\n' "$1" > "$CONFIG_FILE"; }
+prompt_delete_index() { local i; read -r i; printf '%s' "$i"; }
+inbound_field() { printf 'node-%s' "$1"; }
+node_display_name() { printf '%s' "$1"; }
+printf '%s\n' '{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct","rules":[{"action":"sniff"}]}}' > "$CONFIG_FILE"
+manage_named_split_outbound SS isp-ss shadowsocks add_ss_outbound <<< $'1\nhk\n192.0.2.1\n8388\n5\npass'
+add_ss_outbound isp-ss-tw <<< $'192.0.2.2\n8388\n5\npass'
+manage_named_split_outbound SOCKS5 socks5 socks add_socks5_outbound <<< $'1\nus\n192.0.2.3\n1080\n'
+add_socks5_outbound socks5-jp <<< $'192.0.2.4\n1080\n'
+[[ $(choose_split_outbound <<< 4) == socks5-jp ]]
+add_warp_node_route <<< $'1\n0'
+add_scoped_split_rule <<< $'0\n1\nExample.org, .example.org\n3\ny'
+add_scoped_split_rule <<< $'1\n1\nexample.org\n4\ny'
+add_scoped_split_rule <<< $'0\n2\n2\ny'
+add_scoped_split_rule <<< $'1\n2\n3\ny'
+add_scoped_split_rule <<< $'0\n1\nexample.org\n4\ny'
+[[ $(count_split_rules) == 5 ]]
+toggle_warp_ruleset global-ai 'AI' ai.srs <<< 1
+[[ $(split_ruleset_outbound global-ai) == isp-ss-hk ]]
+toggle_warp_ruleset global-ai 'AI' ai.srs <<< 1
+[[ -z $(split_ruleset_outbound global-ai) && $(count_split_rules) == 5 ]]
+jq -e '.route.final=="direct" and .route.rules[0].action=="sniff" and
+    ([.route.rules[]|select(.domain_suffix==["example.org"])|[.inbound[0],.outbound]]==[["node-0","socks5-jp"],["node-1","socks5-jp"]]) and
+    ([.route.rules[]|select(.rule_set=="sb-node-ai")|.outbound]==["isp-ss-tw","socks5-us"]) and
+    (.route.rules[-1]|.inbound==["node-0"] and .outbound=="isp-ss-hk") and (.route.rule_set|length==1)' "$CONFIG_FILE"
+manage_named_split_outbound SOCKS5 socks5 socks add_socks5_outbound <<< $'2\n2\ny'
+jq -e '([.outbounds[].tag] == ["direct","isp-ss-hk","isp-ss-tw","socks5-jp"]) and
+       all(.route.rules[]; .outbound != "socks5-us") and (.route.rules|length==5)' "$CONFIG_FILE"
+''')
+
     def test_damaged_config_and_backup_untouched(self):
         self.run_functions(['ensure_config'], r'''
 for bad in '{broken' '' 'null' '[]'; do

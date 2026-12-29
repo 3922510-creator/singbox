@@ -140,7 +140,7 @@ menu_tools < /dev/null
                 "nodes_summary_line", "menu_nodes",
                 "has_warp_endpoint", "has_socks5_outbound", "has_ss_outbound", "split_ruleset_outbound",
                 "count_split_rules", "warp_summary_short", "manage_socks5_outbound", "manage_ss_outbound",
-                "menu_warp_manage", "menu_warp",
+                "menu_warp_manage", "menu_warp", "manage_named_split_outbound",
             ],
             r'''
 PAUSE_COUNT=0
@@ -154,7 +154,7 @@ view_split_exit_ips() { echo probe >> "$PROBE_COUNT_FILE"; printf 'S5 IPv4：203
 # 未配置时直接进入添加流程（7=SOCKS5, 8=SS）；空回车刷新不增加 pause。
 add_socks5_outbound() { printf 'SOCKS5-menu-dispatched\n'; }
 add_ss_outbound() { printf 'SS-menu-dispatched\n'; }
-menu_warp <<< $'\n7\n8\n0\n'
+menu_warp <<< $'\n7\n1\ntest\n8\n1\nhome\n0\n'
 [[ "$PAUSE_COUNT" -eq 2 ]]
 [[ $(wc -l < "$PROBE_COUNT_FILE") -eq 1 ]]
 menu_warp < /dev/null
@@ -173,7 +173,8 @@ menu_warp < /dev/null
         self.assertIn("S5 IPv4：203.0.113.4", out)
         self.assertLess(out.index("S5 IPv4：203.0.113.4"), out.index("分流规则"))
         self.assertNotIn("正在检测", out)
-        self.assertIn("请选择 [0-8]", out)
+        self.assertIn("请选择 [0-9]", out)
+        self.assertIn("9) 节点专属规则", out)
 
     def test_narrow_terminal_no_overwide_fixed_dashes(self):
         source = SCRIPT.read_text(encoding="utf-8")

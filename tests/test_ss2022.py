@@ -94,8 +94,9 @@ link=$(sed -n 's/^  分享链接: //p' "$D/add")
         core = os.environ.get('SING_BOX_TEST_BIN') or shutil.which('sing-box')
         if not core:
             self.skipTest('set SING_BOX_TEST_BIN to check with a real sing-box core')
-        self.run_shell('edit_vless_ws_node read_vless_ws_uuid read_vless_ws_path '
-                       'save_and_check_config apply_config_and_restart node_display_name', r'''
+        self.run_shell('edit_node read_vless_ws_uuid read_vless_ws_path read_valid_port port_in_use '
+                       'save_and_check_config apply_config_and_restart node_display_name '
+                       'prompt_delete_index inbound_count inbound_field inbound_node_type', r'''
 old=aaaaaaaa-2222-4333-8444-555555555555
 new=bbbbbbbb-2222-4333-8444-555555555555
 jq --arg old "$old" '.inbounds = [
@@ -108,20 +109,20 @@ cp "$D/original" "$CONFIG_FILE"
 svc_active() { return 0; }
 restarts=0
 svc_restart() { restarts=$((restarts+1)); }
-if edit_vless_ws_node <<<$'2\n'; then exit 1; fi
-if edit_vless_ws_node <<<$'99999999999999999999999\n'; then exit 1; fi
-edit_vless_ws_node <<<$'1\n\n\n'
-edit_vless_ws_node <<<"$(printf '1\n%s\n/shared\nn' "$new")"
+edit_node <<<$'3\n'
+edit_node <<<$'99999999999999999999999\n'
+edit_node <<<$'2\n\n\n\n'
+edit_node <<<"$(printf '2\n\n%s\n/shared\nn' "$new")"
 cmp "$D/original" "$CONFIG_FILE"
 [[ "$restarts" == 0 && ! -e "$CONFIG_FILE.bak" ]]
-edit_vless_ws_node <<<"$(printf '1\n%s\nbad path\n/Shared/v1\ny' "$new")"
+edit_node <<<"$(printf '2\n\n%s\nbad path\n/Shared/v1\ny' "$new")"
 jq --arg new "$new" '.inbounds[1].users[0].uuid = $new | .inbounds[1].transport.path = "/Shared/v1"' "$D/original" > "$D/expected"
 cmp "$D/expected" "$CONFIG_FILE"
 cmp "$D/original" "$CONFIG_FILE.bak"
 [[ "$restarts" == 1 ]]
 "$BIN_FILE" check -c "$CONFIG_FILE"
 svc_restart() { restarts=$((restarts+1)); [[ "$restarts" == 3 ]]; }
-if edit_vless_ws_node <<<$'1\n\n/rollback\ny'; then exit 1; fi
+if edit_node <<<$'2\n\n\n/rollback\ny'; then exit 1; fi
 cmp "$D/expected" "$CONFIG_FILE"
 [[ "$restarts" == 3 ]]
 ''', core=core)

@@ -18,7 +18,7 @@ class NodeNamesTests(unittest.TestCase):
                  "inbound_count", "inbound_field", "inbound_node_type", "count_by_type",
                  "ss2022_count", "format_url_host", "apply_config_and_restart",
                  "view_node_links", "add_vmess_ws_node", "vmess_ws_link",
-                 "read_vless_ws_path", "read_vless_ws_uuid",
+                 "read_vless_ws_path", "read_vless_ws_uuid", "edit_node",
                  "add_reality_node", "add_anytls_node", "menu_nodes", "delete_node"]
         functions = []
         for name in names:
@@ -71,6 +71,33 @@ grep -Fq "$link" "$META_DIR/links"
 [[ $(prompt_delete_index '删除节点' node <<<'3') == 2 ]]
 add_vmess_ws_node <<< $'16000\n/other-path\n第二个\n'"$UUID"$'\ny'
 jq -e '.inbounds[-1] | .listen_port==16000 and .transport.path=="/other-path"' "$CONFIG_FILE"
+''')
+
+    def test_edit_all_node_types_preserves_tags_routes_and_other_users(self):
+        self.run_shell(r'''
+read_valid_port() { local p; read -r p; printf '%s' "${p:-$2}"; }
+port_in_use() { [[ "$1" == 443 ]]; }
+apply_config_and_restart() { printf '%s' "$1" > "$CONFIG_FILE"; }
+report_firewall_port() { printf '%s\n' "$*" >> "$META_DIR/firewall"; }
+key=$(printf '%043d=' 0)
+new_uuid=12345678-1234-1234-1234-123456789abc
+jq '.inbounds[0].tls.reality += {enabled:true,handshake:{server:"example.com",server_port:443},private_key:"keep"}
+    | .inbounds[1].users += [{password:"other"}]
+    | .inbounds += [{type:"vmess",tag:"vmess-ws-direct-15949",listen_port:15949,users:[{uuid:"old",alterId:0}],transport:{type:"ws",path:"/old"}},
+      {type:"shadowsocks",tag:"ss2022-8388",listen_port:8388,method:"2022-blake3-aes-256-gcm",password:"old"}]' "$CONFIG_FILE" > "$META_DIR/setup"
+cp "$META_DIR/setup" "$CONFIG_FILE"
+edit_node <<< $'1\n\n'"$new_uuid"$'\nnew.example.com\nABCDEF\ny'
+edit_node <<< $'2\n\n1\nnew-anytls\ny'
+edit_node <<< $'3\n443\n15950\n\n/api/v1/stream\ny'
+edit_node <<< $'4\n8389\ninvalid:\n'"$key"$'\ny'
+jq -e --arg uuid "$new_uuid" --arg key "$key" '
+  (.route.rules[0].inbound == ["vless-reality-443"]) and
+  (.inbounds[0] | .users[0].uuid == $uuid and (.tls | .server_name=="new.example.com" and
+    .reality.handshake.server=="new.example.com" and .reality.short_id==["abcdef"] and .reality.private_key=="keep")) and
+  (.inbounds[1].users == [{password:"new-anytls"},{password:"other"}]) and
+  (.inbounds[2] | .tag=="vmess-ws-direct-15949" and .listen_port==15950 and .users[0]=={uuid:"old",alterId:0} and .transport.path=="/api/v1/stream") and
+  (.inbounds[3] | .tag=="ss2022-8388" and .listen_port==8389 and .password==$key and .method=="2022-blake3-aes-256-gcm")' "$CONFIG_FILE"
+[[ $(<"$META_DIR/firewall") == $'15950 tcp\n8389 tcp,udp' ]]
 ''')
 
     def test_roundtrip_encoding_clear_and_corruption(self):

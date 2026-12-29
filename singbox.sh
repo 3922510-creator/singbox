@@ -16,7 +16,7 @@
 
 set -o pipefail
 
-SCRIPT_VERSION="v3.8.10"
+SCRIPT_VERSION="v3.8.12"
 SSH_BARK_CONFIG="/etc/sb-ssh-bark.json"  # 不放进 sing-box 的配置扫描目录
 SSH_BARK_UNIT="sb-ssh-bark.service"
 
@@ -851,7 +851,7 @@ prompt_delete_index() {
     local choice
     read -rp "  请输入序号 (0 或回车取消): " choice || { echo ""; return; }
     [[ -z "$choice" || "$choice" == "0" ]] && { echo ""; return; }
-    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [ "$choice" -lt 1 ] || [ "$choice" -gt "$n" ]; then
+    if ! [[ "$choice" =~ ^[1-9][0-9]*$ && ${#choice} -le ${#n} && choice -le n ]]; then
         echo -e "  ${RED}无效序号！${PLAIN}" >&2
         echo ""
         return
@@ -1282,48 +1282,113 @@ add_vmess_ws_node() {
     fi
 }
 
-edit_vless_ws_node() {
+edit_node() {
     ensure_config || return 1
-    local rows i tag choice count idx old_uuid old_path uuid path candidate yn
-    local -a indices=()
-    rows=$(jq -r '
-        .inbounds | to_entries[] | select(.value |
-            .type == "vless" and .transport.type == "ws" and .tls.enabled != true and
-            (.tag // "" | test("^vless-ws-direct-[0-9]+$")) and (.users | length == 1)) |
-        [.key, .value.tag] | @tsv
-    ' "$CONFIG_FILE") || return 1
-    if [ -z "$rows" ]; then
-        printf '  没有可编辑的 SB 单用户 VLESS + WS 直连节点。\n'
-        return 0
+    local idx kind node old_port port network=tcp count user=0 choice key='' value='' old_value
+    local path='' old_path sni='' sid='' method updated candidate yn
+    idx=$(prompt_delete_index '要编辑的节点' node) || return 1
+    [ -n "$idx" ] || return 0
+    kind=$(inbound_node_type "$idx")
+    node=$(jq -ce --argjson i "$idx" '.inbounds[$i]' "$CONFIG_FILE") || return 1
+    old_port=$(jq -r '.listen_port // 0' <<< "$node") || return 1
+    while true; do
+        port=$(read_valid_port "  监听端口 [留空保留 $old_port]: " "$old_port" 0) || return 1
+        if [[ "$port" == "$old_port" ]] || ! port_in_use "$port"; then break; fi
+        printf '  端口 %s 已被占用。\n' "$port" >&2
+    done
+
+    case "$kind" in
+        vless|vmess) key=uuid ;;
+        anytls) key=password ;;
+        ss2022)
+            case "$(jq -r '.network // ""' <<< "$node")" in
+                tcp) network=tcp ;;
+                udp) network=udp ;;
+                *) network=tcp,udp ;;
+            esac
+            method=$(jq -r '.method' <<< "$node") || return 1
+            while true; do
+                read -rsp "  新 SS2022 密钥（$method）[留空保留]: " value || return 1
+                printf '\n'
+                [ -z "$value" ] && break
+                case "$method" in
+                    2022-blake3-aes-128-gcm) [[ "$value" =~ ^[A-Za-z0-9+/]{22}==$ ]] && break ;;
+                    2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305) [[ "$value" =~ ^[A-Za-z0-9+/]{43}=$ ]] && break ;;
+                    *) printf '  此加密方式的密钥请通过配置文件维护。\n' >&2; return 1 ;;
+                esac
+                printf '  密钥长度或 Base64 格式不正确。\n' >&2
+            done ;;
+        *) return 1 ;;
+    esac
+    if [ -n "$key" ]; then
+        count=$(jq -r '(.users // []) | length' <<< "$node") || return 1
+        if (( count > 1 )); then
+            printf '  此节点有 %s 个用户，按配置中的顺序编号。\n' "$count"
+            while true; do
+                read -rp "  编辑哪个用户 [1-$count，回车跳过凭据]: " choice || return 1
+                if [ -z "$choice" ]; then key=''; break; fi
+                if [[ "$choice" =~ ^[1-9][0-9]*$ && ${#choice} -le ${#count} && choice -le count ]]; then
+                    user=$((choice-1)); break
+                fi
+                printf '  无效的用户序号。\n' >&2
+            done
+        elif (( count == 0 )); then
+            key=''
+        fi
+        if [[ "$key" == uuid ]]; then
+            old_value=$(jq -r --argjson u "$user" '.users[$u].uuid // ""' <<< "$node") || return 1
+            value=$(read_vless_ws_uuid '新 UUID [留空保留]: ' "$old_value") || return 1
+        elif [[ "$key" == password ]]; then
+            while true; do
+                read -rsp '  新 AnyTLS 密码 [留空保留]: ' value || return 1
+                printf '\n'
+                [[ -z "$value" || "$value" =~ ^[A-Za-z0-9._~-]{1,128}$ ]] && break
+                printf '  密码请使用 1–128 个字母、数字或 . _ ~ -。\n' >&2
+            done
+        fi
     fi
-    while IFS=$'\t' read -r i tag; do
-        indices+=("$i")
-        printf '  [%s] %s (%s)\n' "${#indices[@]}" "$(node_display_name "$tag")" "$tag"
-    done <<< "$rows"
-    read -rp '  选择要修改的 WS 节点 [0 返回]: ' choice || return 0
-    case "$choice" in ''|0) return 0 ;; esac
-    count=${#indices[@]}
-    if ! [[ "$choice" =~ ^[1-9][0-9]*$ && ${#choice} -le ${#count} && choice -le count ]]; then
-        printf '  无效的节点序号。\n' >&2
-        return 1
+    if jq -e '.transport.type == "ws"' <<< "$node" >/dev/null; then
+        old_path=$(jq -r '.transport.path // "/"' <<< "$node") || return 1
+        path=$(read_vless_ws_path "新 WebSocket 路径 [留空保留 $old_path]: " "$old_path") || return 1
+        if [[ "$path" == "$old_path" ]]; then path=''; fi
     fi
-    idx=${indices[choice-1]}
-    old_uuid=$(jq -er --argjson i "$idx" '.inbounds[$i].users[0].uuid | strings' "$CONFIG_FILE") || return 1
-    old_path=$(jq -r --argjson i "$idx" '.inbounds[$i].transport.path // "/"' "$CONFIG_FILE") || return 1
-    uuid=$(read_vless_ws_uuid '新 UUID [留空保留现值]: ' "$old_uuid") || return 1
-    path=$(read_vless_ws_path "新 WebSocket 路径 [留空保留 $old_path]: " "$old_path") || return 1
-    if [ "$uuid" = "$old_uuid" ] && [ "$path" = "$old_path" ]; then
-        printf '  未修改 UUID 或路径。\n'
-        return 0
+    if jq -e '.tls.reality.enabled == true' <<< "$node" >/dev/null; then
+        while true; do
+            read -rp '  新 REALITY SNI [留空保留]: ' sni || return 1
+            [[ -z "$sni" || ( ${#sni} -le 253 && "$sni" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ) ]] && break
+            printf '  请输入域名，不含协议、端口或路径。\n' >&2
+        done
+        while true; do
+            read -rp '  新 Short ID [首项，留空保留]: ' sid || return 1
+            [[ -z "$sid" || "$sid" =~ ^([A-Fa-f0-9]{2}){1,8}$ ]] && break
+            printf '  Short ID 须为 2–16 个偶数长度的十六进制字符。\n' >&2
+        done
     fi
-    candidate=$(jq --argjson i "$idx" --arg uuid "$uuid" --arg path "$path" --arg old_path "$old_path" '
-        .inbounds[$i].users[0].uuid = $uuid |
-        if $path == $old_path then . else .inbounds[$i].transport.path = $path end
-    ' "$CONFIG_FILE") || return 1
+    updated=$(jq -c --argjson port "$port" --argjson user "$user" --arg key "$key" --arg val "$value" \
+        --arg type "$kind" --arg path "$path" --arg sni "$sni" --arg sid "${sid,,}" '
+        .listen_port = $port |
+        if $val == "" then . elif $type == "ss2022" then .password = $val
+        elif $key != "" then .users[$user][$key] = $val else . end |
+        if $path != "" then .transport.path = $path else . end |
+        if $sni != "" then
+            if .tls.reality.handshake.server == .tls.server_name then .tls.reality.handshake.server = $sni else . end |
+            .tls.server_name = $sni
+        else . end |
+        if $sid != "" then .tls.reality.short_id[0] = $sid else . end
+    ' <<< "$node") || return 1
+    if [[ "$updated" == "$node" ]]; then printf '  未修改节点。\n'; return 0; fi
     read -rp '  保存并重启 Sing-box？旧链接可能失效。[y/N]: ' yn || return 0
     [[ "$yn" =~ ^[Yy]$ ]] || return 0
+    if [[ "$port" != "$old_port" ]] && port_in_use "$port"; then
+        printf '  端口 %s 已被占用，请重新选择。\n' "$port" >&2
+        return 1
+    fi
+    candidate=$(jq --argjson i "$idx" --argjson old "$node" --argjson new "$updated" '
+        if .inbounds[$i] != $old then error("节点已被其他操作修改，请重新进入菜单") else .inbounds[$i] = $new end
+    ' "$CONFIG_FILE") || return 1
     apply_config_and_restart "$candidate" || return 1
-    printf '  WS 节点已更新；可在「查看节点链接 / 二维码」获取新链接。\n'
+    if [[ "$port" != "$old_port" ]]; then report_firewall_port "$port" "$network"; fi
+    printf '  节点已更新；可在「查看节点链接 / 二维码」获取新链接。\n'
 }
 
 add_anytls_node() {
@@ -1826,8 +1891,8 @@ menu_nodes() {
         menu_option 6 "添加 Shadowsocks 2022 节点"
         menu_option 7 "添加 VLESS + WS 节点（无 TLS 直连）"
         menu_option 9 "添加 VMess AEAD + WS 节点（无 TLS 直连）"
-        menu_section "WS 节点维护"
-        menu_option 8 "修改 VLESS + WS 的 UUID / 路径"
+        menu_section "节点维护"
+        menu_option 8 "编辑节点配置（所有类型）"
         menu_back
         read_menu_choice "请选择 [0-9]" || return 0
         c="$REPLY"
@@ -1840,7 +1905,7 @@ menu_nodes() {
             5) add_anytls_node; pause ;;
             6) add_ss2022_node; pause ;;
             7) add_vless_ws_node; pause ;;
-            8) edit_vless_ws_node; pause ;;
+            8) edit_node; pause ;;
             9) add_vmess_ws_node; pause ;;
             0) return ;;
             *) menu_invalid ;;
@@ -3778,6 +3843,11 @@ choose_split_outbound() {
     if jq -e 'any(.outbounds[]?; .tag == "isp-ss" and .type == "shadowsocks")' "$CONFIG_FILE" >/dev/null 2>&1; then
         tags+=(isp-ss); labels+=("SS 家宽")
     fi
+    local extra
+    while IFS= read -r extra; do
+        [ -n "$extra" ] || continue
+        tags+=("$extra"); labels+=("$extra")
+    done < <(jq -r '.outbounds[]? | select((.type == "socks" and .version == "5" and (.tag // "" | test("^socks5-[a-zA-Z0-9_-]+$"))) or (.type == "shadowsocks" and (.tag // "" | test("^isp-ss-[a-zA-Z0-9_-]+$")))) | .tag' "$CONFIG_FILE")
     if [ "${#tags[@]}" -eq 0 ]; then
         printf '%b请先添加 WARP、SOCKS5 或 SS 家宽出口。%b\n' "$YELLOW" "$PLAIN" >&2
         return 1
@@ -3786,7 +3856,7 @@ choose_split_outbound() {
     for i in "${!tags[@]}"; do printf '  %s. %s\n' "$((i+1))" "${labels[$i]}" >&2; done
     read -rp '  选择出口（回车取消）: ' choice || return 1
     [ -n "$choice" ] || return 1
-    if ! [[ "$choice" =~ ^[0-9]{1,2}$ ]] || (( 10#$choice < 1 || 10#$choice > ${#tags[@]} )); then
+    if ! [[ "$choice" =~ ^[0-9]{1,9}$ ]] || (( 10#$choice < 1 || 10#$choice > ${#tags[@]} )); then
         menu_invalid >&2; return 1
     fi
     tag=${tags[$((10#$choice-1))]}
@@ -3795,14 +3865,13 @@ choose_split_outbound() {
 
 add_socks5_outbound() {
     ensure_config || return 1
-    local host port username password='' temp_json
-    if ! has_socks5_outbound && jq -e 'any((.outbounds[]?, .endpoints[]?); .tag == "socks5")' "$CONFIG_FILE" >/dev/null; then
-        printf '%b标签 socks5 已被其他出口占用，未修改配置。%b\n' "$RED" "$PLAIN"
-        return 1
+    local host port username password='' temp_json tag="${1:-socks5}"
+    if jq -e --arg tag "$tag" 'any(.endpoints[]?; .tag == $tag) or any(.outbounds[]?; .tag == $tag and (.type != "socks" or .version != "5"))' "$CONFIG_FILE" >/dev/null; then
+        printf '标签 %s 已被其他出口占用，未修改配置。\n' "$tag" >&2; return 1
     fi
-    if has_socks5_outbound; then
+    if jq -e --arg tag "$tag" 'any(.outbounds[]?; .tag == $tag)' "$CONFIG_FILE" >/dev/null; then
         printf '  当前 SOCKS5：'
-        jq -r '.outbounds[] | select(.tag == "socks5") | "\(.server) 端口 \(.server_port)"' "$CONFIG_FILE"
+        jq -r --arg tag "$tag" '.outbounds[] | select(.tag == $tag) | "\(.server) 端口 \(.server_port)"' "$CONFIG_FILE"
         printf '  重新设置会保留关联分流规则。\n'
     fi
     read -rp '  SOCKS5 地址（域名 / IP，回车取消）: ' host || return 0
@@ -3820,12 +3889,12 @@ add_socks5_outbound() {
         printf '\n'
         [ -n "$password" ] || { printf '%b密码不能为空。%b\n' "$RED" "$PLAIN"; return 1; }
     fi
-    temp_json=$(jq --arg host "$host" --argjson port "$((10#$port))" \
+    temp_json=$(jq --arg tag "$tag" --arg host "$host" --argjson port "$((10#$port))" \
         --rawfile username /dev/fd/3 --rawfile password /dev/fd/4 '
-        ({type:"socks", tag:"socks5", version:"5", server:$host, server_port:$port} +
+        ({type:"socks", tag:$tag, version:"5", server:$host, server_port:$port} +
           (if $username == "" then {} else {username:$username, password:$password} end)) as $proxy |
-        if any(.outbounds[]?; .tag == "socks5") then
-            .outbounds |= map(if .tag == "socks5" then $proxy else . end)
+        if any(.outbounds[]?; .tag == $tag) then
+            .outbounds |= map(if .tag == $tag then (del(.username,.password) + $proxy) else . end)
         else .outbounds = ((.outbounds // []) + [$proxy]) end
     ' "$CONFIG_FILE" 3< <(printf '%s' "$username") 4< <(printf '%s' "$password")) || return 1
     if apply_config_and_restart "$temp_json"; then
@@ -3944,13 +4013,11 @@ _parse_ss_uri() {
 
 add_ss_outbound() {
     ensure_config || return 1
-    local host port method password choice temp_json parsed rc
-    if ! has_ss_outbound && jq -e 'any((.outbounds[]?, .endpoints[]?); .tag == "isp-ss")' "$CONFIG_FILE" >/dev/null; then
-        printf '标签 isp-ss 已被其他出口占用，未修改配置。\n' >&2; return 1
+    local host port method password choice temp_json parsed rc tag="${1:-isp-ss}"
+    if jq -e --arg tag "$tag" 'any(.endpoints[]?; .tag == $tag) or any(.outbounds[]?; .tag == $tag and .type != "shadowsocks")' "$CONFIG_FILE" >/dev/null; then
+        printf '标签 %s 已被其他出口占用，未修改配置。\n' "$tag" >&2; return 1
     fi
-    if has_ss_outbound; then
-        jq -r '.outbounds[] | select(.tag == "isp-ss") | "当前 SS 家宽：\(.server):\(.server_port) [\(.method)]；更新保留分流规则。"' "$CONFIG_FILE"
-    fi
+    jq -r --arg tag "$tag" '.outbounds[]? | select(.tag == $tag) | "当前 SS：\(.server):\(.server_port) [\(.method)]；更新保留分流规则。"' "$CONFIG_FILE"
     read -rp '  SS 链接（ss://...）或地址（域名 / IP，回车取消）: ' host || return 0
     host="${host//$'\r'/}"
     host="${host#"${host%%[![:space:]]*}"}"
@@ -3996,15 +4063,15 @@ add_ss_outbound() {
         [ -n "$password" ] || { printf '密钥 / 密码不能为空。\n' >&2; return 1; }
     fi
     # 密钥不通过 argv 传递；由核心校验 SS2022 密钥长度与配置兼容性。
-    temp_json=$(jq --arg host "$host" --argjson port "$((10#$port))" --arg method "$method" \
+    temp_json=$(jq --arg tag "$tag" --arg host "$host" --argjson port "$((10#$port))" --arg method "$method" \
         --rawfile password /dev/fd/3 '
-        {type:"shadowsocks",tag:"isp-ss",server:$host,server_port:$port,method:$method,password:$password} as $proxy |
-        if any(.outbounds[]?; .tag == "isp-ss") then
-            .outbounds |= map(if .tag == "isp-ss" then (. + $proxy) else . end)
+        {type:"shadowsocks",tag:$tag,server:$host,server_port:$port,method:$method,password:$password} as $proxy |
+        if any(.outbounds[]?; .tag == $tag) then
+            .outbounds |= map(if .tag == $tag then (. + $proxy) else . end)
         else .outbounds = ((.outbounds // []) + [$proxy]) end
     ' "$CONFIG_FILE" 3< <(printf '%s' "$password")) || return 1
     if apply_config_and_restart "$temp_json"; then
-        printf 'SS 家宽已保存（isp-ss）；未自动开启分流或修改默认出口。\n'
+        printf 'SS 出口已保存（%s）；未自动开启分流或修改默认出口。\n' "$tag"
     else return 1; fi
 }
 
@@ -4030,11 +4097,11 @@ add_warp_node_route() {
     selected=$(inbound_field "$real_idx" "tag")
     [ -n "$selected" ] || return 1
 
-    temp_json=$(jq --arg tag "$selected" --arg to "$outbound" '
+    temp_json=$(jq --arg tag "$selected" --arg to "$outbound" --arg wdns "${WARP_DNS_TAG:-sb-warp-dns}" '
         .route.rules |= (
-          [(. // [])[] | select((.outbound != "warp" and .outbound != "socks5" and .outbound != "isp-ss") or
+          [(. // [])[] | select((.outbound // "" | test("^(warp|socks5|isp-ss|socks5-[A-Za-z0-9_-]+|isp-ss-[A-Za-z0-9_-]+)$") | not) or
             ((.inbound != [$tag] and .inbound != $tag) or ((keys - ["inbound","outbound","action"]) | length > 0)))] |
-          ((map(.outbound != null) | index(true)) // length) as $i |
+          ((map((.action == "resolve" and .server == $wdns) or (.outbound != null and (if has("inbound") then (keys - ["inbound","outbound","action"] | length == 0) else true end))) | index(true)) // length) as $i |
           .[:$i] + [{inbound:[$tag],outbound:$to}] + .[$i:])
     ' "$CONFIG_FILE") || return 1
     if apply_config_and_restart "$temp_json"; then
@@ -4055,7 +4122,7 @@ add_warp_route() {
     fi
     local temp_json
     temp_json=$(jq --argjson doms "$arr" --arg to "$outbound" --arg wdns "${WARP_DNS_TAG:-sb-warp-dns}" '
-        def same_domains: (.outbound == "warp" or .outbound == "socks5" or .outbound == "isp-ss") and
+        def same_domains: (.outbound // "" | test("^(warp|socks5|isp-ss|socks5-[A-Za-z0-9_-]+|isp-ss-[A-Za-z0-9_-]+)$")) and
           ((keys - ["domain_suffix","outbound","action"]) | length == 0) and
           (([.domain_suffix? | if type == "array" then .[] else strings end] | unique) == ($doms | unique));
         .route.rules |= ((. // []) |
@@ -4069,9 +4136,57 @@ add_warp_route() {
     fi
 }
 
+add_scoped_split_rule() {
+    ensure_config || return 1
+    local idx tag choice outbound domains='[]' raw preset='' file='' candidate yn
+    idx=$(prompt_delete_index '要设置专属规则的节点' node) || return 1
+    [ -n "$idx" ] || return 0
+    tag=$(inbound_field "$idx" tag) || return 1
+    [ -n "$tag" ] || return 1
+    printf '  1. 自定义域名后缀\n  2. AI 规则集\n  3. 流媒体规则集\n'
+    read -rp '  选择规则 [1-3，回车取消]: ' choice || return 0
+    case "$choice" in
+        1) read -rp '  域名后缀（逗号分隔，回车取消）: ' raw || return 0
+           [ -n "$raw" ] || return 0
+           domains=$(jq -nce --arg raw "$raw" '$raw | split(",") | map(gsub("^\\s+|\\s+$"; "") | ascii_downcase | ltrimstr(".")) | unique | select(length>0 and all(.[]; length<=253 and test("^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")))') || { printf '  域名后缀无效。\n' >&2; return 1; } ;;
+        2) preset=sb-node-ai; file="$WARP_AI_RULE_FILE" ;;
+        3) preset=sb-node-media; file="$WARP_MEDIA_RULE_FILE" ;;
+        '') return 0 ;;
+        *) menu_invalid; return 1 ;;
+    esac
+    outbound=$(choose_split_outbound) || return 0
+    printf '  %s → %s\n' "$(node_display_name "$tag")" "$outbound"
+    read -rp '  保存规则并重启 Sing-box？[y/N]: ' yn || return 0
+    [[ "$yn" =~ ^[Yy]$ ]] || return 0
+    candidate=$(jq --arg tag "$tag" --arg to "$outbound" --arg preset "$preset" \
+        --arg url "${GEOSITE_BASE}/${file}" --argjson doms "$domains" --arg wdns "${WARP_DNS_TAG:-sb-warp-dns}" '
+        def managed: (.outbound // "" | test("^(warp|socks5|isp-ss|socks5-[A-Za-z0-9_-]+|isp-ss-[A-Za-z0-9_-]+)$"));
+        ({inbound:[$tag],action:"route",outbound:$to} +
+          (if $preset == "" then {domain_suffix:$doms} else {rule_set:$preset} end)) as $rule |
+        def same: managed and (.inbound == [$tag] or .inbound == $tag) and
+          (if $preset != "" then .rule_set == $preset and (keys - ["inbound","action","outbound","rule_set"] | length == 0)
+           else (.domain_suffix | if type == "array" then sort | unique else [.] end) == $doms and (keys - ["inbound","action","outbound","domain_suffix"] | length == 0) end);
+        if $preset != "" and (any(.route.rule_set[]?; .tag == $preset) | not) then
+          .http_clients = ((.http_clients // []) | if any(.[]; .tag == "rs-http") then . else . + [{tag:"rs-http"}] end) |
+          .route.rule_set += [{tag:$preset,type:"remote",format:"binary",url:$url,http_client:"rs-http"}]
+        else . end |
+        .route.rules |= ((. // []) |
+          if any(.[]; same) then map(if same then $rule else . end)
+          else
+            (first(to_entries[] | select(.value as $v |
+                ($v.action == "resolve" and $v.server == $wdns) or
+                ($v.outbound != null and ((($v.inbound // []) | length) == 0 or
+                 ($v | keys - ["inbound","action","outbound"] | length) == 0))) | .key) // length) as $i |
+            .[:$i] + [$rule] + .[$i:]
+          end)
+    ' "$CONFIG_FILE") || return 1
+    apply_config_and_restart "$candidate" || return 1
+    printf '  节点专属规则已保存。\n'
+}
+
 split_ruleset_outbound() {
     jq -r --arg t "$1" '
-      first(.route.rules[]? | select((.outbound == "warp" or .outbound == "socks5" or .outbound == "isp-ss") and
+      first(.route.rules[]? | select((.outbound // "" | test("^(warp|socks5|isp-ss|socks5-[A-Za-z0-9_-]+|isp-ss-[A-Za-z0-9_-]+)$")) and
         (.rule_set == $t or ((.rule_set | type) == "array" and (.rule_set | index($t)) != null))) | .outbound)
     ' "$CONFIG_FILE" 2>/dev/null
 }
@@ -4105,7 +4220,7 @@ toggle_warp_ruleset() {
           .route = (.route // {}) |
           .route.rule_set = [.route.rule_set[]? | select(.tag as $x | ($drop | index($x)) == null)] |
           .route.rules = [.route.rules[]? | select(
-            (.outbound != "warp" and .outbound != "socks5" and .outbound != "isp-ss") or (
+            (.outbound // "" | test("^(warp|socks5|isp-ss|socks5-[A-Za-z0-9_-]+|isp-ss-[A-Za-z0-9_-]+)$") | not) or (
               .rule_set as $rs |
               (($rs | type) != "string" or ($drop | index($rs)) == null) and
               (($rs | type) != "array" or (all($rs[]; . as $x | ($drop | index($x)) == null)))
@@ -4128,7 +4243,7 @@ toggle_warp_ruleset() {
           ) |
           .route.rules = (
             [.route.rules[]? | select(
-              (.outbound != "warp" and .outbound != "socks5" and .outbound != "isp-ss") or (
+              (.outbound // "" | test("^(warp|socks5|isp-ss|socks5-[A-Za-z0-9_-]+|isp-ss-[A-Za-z0-9_-]+)$") | not) or (
                 .rule_set as $rs |
                 (($rs | type) != "string" or ($drop | index($rs)) == null) and
                 (($rs | type) != "array" or (all($rs[]; . as $x | ($drop | index($x)) == null)))
@@ -4164,7 +4279,7 @@ count_split_rules() {
       ([$r | to_entries[] | select(.value.action == "resolve" and .value.server == $wdns) | .key][0]) as $s |
       [range(0; ($r | length)) as $i |
        select(($s == null or ($i != $s and $i != ($s + 1) and $i != ($s + 2))) and
-              ($r[$i].outbound == "warp" or $r[$i].outbound == "socks5" or $r[$i].outbound == "isp-ss"))] | length
+              ($r[$i].outbound // "" | test("^(warp|socks5|isp-ss|socks5-[A-Za-z0-9_-]+|isp-ss-[A-Za-z0-9_-]+)$")))] | length
     ' "$CONFIG_FILE" 2>/dev/null
 }
 
@@ -4181,7 +4296,7 @@ view_warp_rules() {
           ([$r | to_entries[] | select(.value.action == "resolve" and .value.server == $wdns) | .key][0]) as $s |
           [range(0; ($r | length)) as $i |
            select(($s == null or ($i != $s and $i != ($s + 1) and $i != ($s + 2))) and
-                  ($r[$i].outbound == "warp" or $r[$i].outbound == "socks5" or $r[$i].outbound == "isp-ss")) | $r[$i]]
+                  ($r[$i].outbound // "" | test("^(warp|socks5|isp-ss|socks5-[A-Za-z0-9_-]+|isp-ss-[A-Za-z0-9_-]+)$"))) | $r[$i]]
           | to_entries[]
           | .value as $item
           | ([
@@ -4224,7 +4339,7 @@ delete_warp_rule() {
       ([$r | to_entries[] | select(.value.action == "resolve" and .value.server == $wdns) | .key][0]) as $s |
       [range(0; ($r | length)) as $i |
        select(($s == null or ($i != $s and $i != ($s + 1) and $i != ($s + 2))) and
-              ($r[$i].outbound == "warp" or $r[$i].outbound == "socks5" or $r[$i].outbound == "isp-ss")) | $i][$k]
+              ($r[$i].outbound // "" | test("^(warp|socks5|isp-ss|socks5-[A-Za-z0-9_-]+|isp-ss-[A-Za-z0-9_-]+)$"))) | $i][$k]
     ' "$CONFIG_FILE") || return 1
     local temp_json
     temp_json=$(jq --argjson i "$abs" --arg ai "$WARP_AI_RULE_TAG" --arg media "$WARP_MEDIA_RULE_TAG" '
@@ -4372,6 +4487,7 @@ view_split_exit_ips() {
     if has_ss_outbound; then
         probe_split_outbound isp-ss SS || :
     fi
+    # 额外出口不在每次打开菜单时串行探测，避免一个离线出口拖慢整个面板。
     return 0
 }
 
@@ -4448,46 +4564,62 @@ menu_warp_manage() {
     done
 }
 
-manage_socks5_outbound() {
-    local c yn cur
-    if ! has_socks5_outbound; then
-        add_socks5_outbound
-        pause
-        return 0
+manage_named_split_outbound() {
+    local kind="$1" prefix="$2" type="$3" add="$4" rows tag name choice yn candidate i
+    local -a tags=()
+    rows=$(jq -r --arg prefix "$prefix" --arg type "$type" '
+      .outbounds[]? | select(.type == $type and ($type != "socks" or .version == "5") and
+        (.tag // "" | . == $prefix or startswith($prefix + "-"))) |
+      [.tag, (.server // ""), (.server_port // "")] | @tsv' "$CONFIG_FILE") || return 1
+    printf '\n  %s 出口管理\n  1. 添加新出口\n' "$kind"
+    while IFS=$'\t' read -r tag name i; do
+        [ -n "$tag" ] || continue
+        tags+=("$tag")
+        printf '  %s. %s (%s:%s)\n' "$((${#tags[@]}+1))" "$tag" "$name" "$i"
+    done <<< "$rows"
+    read -rp '  选择新增或管理已有出口（回车取消）: ' choice || return 0
+    [ -n "$choice" ] || return 0
+    if [[ "$choice" == 1 ]]; then
+        read -rp '  出口名称（如 hk、tw-home；字母、数字、下划线或连字符）: ' name || return 0
+        [ -n "$name" ] || return 0
+        [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$ ]] || { printf '  出口名称无效。\n' >&2; return 1; }
+        tag="$prefix-$name"
+        if jq -e --arg tag "$tag" 'any((.outbounds[]?, .endpoints[]?); .tag == $tag)' "$CONFIG_FILE" >/dev/null; then
+            printf '  出口 %s 已存在，请从列表选择更新。\n' "$tag" >&2; return 1
+        fi
+        "$add" "$tag"
+        return
     fi
-    cur=$(jq -r 'first(.outbounds[]? | select(.tag == "socks5") | "\(.server):\(.server_port)") // ""' "$CONFIG_FILE" 2>/dev/null)
-    printf '\n  %b当前 SOCKS5：%b%s%b\n' "$DIM" "$BLUE" "${cur:-已配置}" "$PLAIN"
-    printf '  1. 更新 SOCKS5 出口\n'
-    printf '  2. 删除 SOCKS5 出口及关联规则\n'
-    read -rp '  请选择 [1-2，回车取消]: ' c || return 0
-    case "$c" in
+    if ! [[ "$choice" =~ ^[0-9]{1,9}$ ]] || (( 10#$choice < 2 || 10#$choice > ${#tags[@]}+1 )); then menu_invalid; return 1; fi
+    tag=${tags[$((10#$choice-2))]}
+    printf '  1. 更新 %s（保留关联规则）\n  2. 删除 %s 及其分流规则\n  3. 测试出口 IP\n' "$tag" "$tag"
+    read -rp '  请选择 [1-3，回车取消]: ' choice || return 0
+    case "$choice" in
+        1) "$add" "$tag" ;;
+        2) if jq -e --arg tag "$tag" '.route.final == $tag or ((.route.final // "") == "" and .outbounds[0].tag == $tag) or any(.outbounds[]?; .detour == $tag or ((.outbounds // []) | index($tag) != null))' "$CONFIG_FILE" >/dev/null; then
+               printf '  此出口是默认出口或被其他出口引用，请先解除引用。\n' >&2; return 1
+           fi
+           read -rp "  确认删除 $tag 及其分流规则？[y/N]: " yn || return 0
+           [[ "$yn" =~ ^[Yy]$ ]] || return 0
+           candidate=$(config_without_split_outbound "$tag") || return 1
+           apply_config_and_restart "$candidate" || return 1
+           printf '  已删除出口 %s 及其分流规则。\n' "$tag" ;;
+        3) local result
+           result=$(probe_split_outbound "$tag" "$tag") || return 1
+           printf '%s\n' "${result:-  未能取得出口 IP。}" ;;
         '') return 0 ;;
-        1) add_socks5_outbound; pause ;;
-        2) read -rp '  确认删除 SOCKS5 出口及全部关联分流规则？[y/N]: ' yn || return 0
-           if [[ "$yn" =~ ^[Yy]$ ]]; then delete_socks5_outbound; pause; fi ;;
-        *) menu_invalid ;;
+        *) menu_invalid; return 1 ;;
     esac
 }
 
+manage_socks5_outbound() {
+    manage_named_split_outbound SOCKS5 socks5 socks add_socks5_outbound
+    pause
+}
+
 manage_ss_outbound() {
-    local c yn cur
-    if ! has_ss_outbound; then
-        add_ss_outbound
-        pause
-        return 0
-    fi
-    cur=$(jq -r 'first(.outbounds[]? | select(.tag == "isp-ss") | "\(.server):\(.server_port) [\(.method)]") // ""' "$CONFIG_FILE" 2>/dev/null)
-    printf '\n  %b当前 SS 家宽：%b%s%b\n' "$DIM" "$BLUE" "${cur:-已配置}" "$PLAIN"
-    printf '  1. 更新 SS 家宽出口（支持 ss:// 链接）\n'
-    printf '  2. 删除 SS 家宽出口及关联规则\n'
-    read -rp '  请选择 [1-2，回车取消]: ' c || return 0
-    case "$c" in
-        '') return 0 ;;
-        1) add_ss_outbound; pause ;;
-        2) read -rp '  确认删除 SS 家宽出口及全部关联分流规则？[y/N]: ' yn || return 0
-           if [[ "$yn" == y ]]; then delete_ss_outbound; pause; fi ;;
-        *) menu_invalid ;;
-    esac
+    manage_named_split_outbound SS isp-ss shadowsocks add_ss_outbound
+    pause
 }
 
 menu_warp() {
@@ -4496,15 +4628,13 @@ menu_warp() {
         local warp_has warp_status ai_state media_state rule_count socks_status ss_status warp_brief
         warp_has=$(has_warp_endpoint)
         warp_status=$(warp_summary_short)
-        socks_status=未配置
-        has_socks5_outbound && socks_status=已配置
+        socks_status=$(jq -r '[.outbounds[]? | select(.type=="socks" and .version=="5" and (.tag // "" | test("^socks5(-[A-Za-z0-9_-]+)?$")))] | length | if .==0 then "未配置" else "\(.) 个" end' "$CONFIG_FILE")
         current_config=$(sha256sum "$CONFIG_FILE")
         if [ "$current_config" != "$exit_ip_config" ]; then
             exit_ip_cache=$(view_split_exit_ips)
             exit_ip_config=$current_config
         fi
-        ss_status=未配置
-        has_ss_outbound && ss_status=已配置
+        ss_status=$(jq -r '[.outbounds[]? | select(.type=="shadowsocks" and (.tag // "" | test("^isp-ss(-[A-Za-z0-9_-]+)?$")))] | length | if .==0 then "未配置" else "\(.) 个" end' "$CONFIG_FILE")
         local header_status="WARP $warp_status / SOCKS5 $socks_status / SS $ss_status"
         [ -z "$exit_ip_cache" ] || header_status+=$'\n'"$exit_ip_cache"
         menu_header "出口与分流" "" "$header_status"
@@ -4519,6 +4649,7 @@ menu_warp() {
         menu_option 3 "自定义域名分流"
         menu_option 4 "节点全部流量分流"
         menu_option 5 "查看 / 删除规则（${rule_count:-0} 条）"
+        menu_option 9 "节点专属规则（AI / 流媒体 / 域名）"
         menu_section "出口管理"
         if [ "$warp_has" -gt 0 ]; then
             warp_brief=$(warp_stack_mode_label "$(get_warp_stack_mode)")
@@ -4529,7 +4660,7 @@ menu_warp() {
         menu_option 7 "SOCKS5 出口 [${socks_status}]"
         menu_option 8 "SS 家宽出口 [${ss_status}]（支持 ss:// 链接）"
         menu_back
-        read_menu_choice "请选择 [0-8]" || return 0
+        read_menu_choice "请选择 [0-9]" || return 0
         c="$REPLY"
         case "$c" in
             "") continue ;;
@@ -4541,6 +4672,7 @@ menu_warp() {
             6) menu_warp_manage ;;
             7) manage_socks5_outbound ;;
             8) manage_ss_outbound ;;
+            9) add_scoped_split_rule; pause ;;
             0) return ;;
             *) menu_invalid ;;
         esac
